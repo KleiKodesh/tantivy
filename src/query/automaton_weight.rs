@@ -192,8 +192,10 @@ where
     /// Without a rank (and outside JSON paths) the cap is applied INSIDE the
     /// dictionary walk: the dictionary is walked shortest first, level by
     /// level, and the walk stops once the cap is reached, so the long tail of
-    /// a broad pattern is never visited. With a rank the whole expansion is
-    /// walked and sorted, since the rank is not known before a term is seen.
+    /// a broad pattern is never visited. With a rank the dictionary is also
+    /// walked shortest first; only when the cap overflows is the whole
+    /// expansion walked and sorted by rank (the rank is not known before a
+    /// term is seen), so a rank costs nothing while every match fits.
     ///
     /// The cap is per segment: an index with several segments may use up to
     /// `cap` terms in each, unless
@@ -362,6 +364,16 @@ where
         let (mut slots, mut truncated) = if self.uses_shortest_first_walk() {
             let check_more = self.matched_terms_sink.is_some() || dicts.len() > 1;
             self.cap_shortest_first(dicts, cap, check_more)?
+        } else if self.json_path_bytes.is_none() {
+            // A rank only decides which terms a full cap leaves out: walk
+            // shortest first, and only when the cap overflows walk it all and
+            // sort by rank.
+            let (slots, truncated) = self.cap_shortest_first(dicts, cap, true)?;
+            if truncated {
+                self.cap_full_walk(dicts, cap)?
+            } else {
+                (slots, truncated)
+            }
         } else {
             self.cap_full_walk(dicts, cap)?
         };
@@ -889,6 +901,32 @@ mod tests {
         assert_eq!(scorer.doc(), 2u32);
         assert_eq!(scorer.advance(), TERMINATED);
         assert_eq!(sink.take_strings(), vec!["abcd".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_automaton_weight_rank_without_overflow_keeps_every_match() -> crate::Result<()> {
+        // a cap every match fits: the rank changes nothing, nothing is truncated
+        let index = create_index()?;
+        let field = index.schema().get_field("title").unwrap();
+        let mut ranked = AutomatonWeight::new(field, PrefixedByA);
+        let sink = super::MatchedTermsSink::new();
+        ranked.set_matched_terms_sink(sink.clone());
+        ranked.set_max_expansions(100);
+        ranked.set_expansion_rank(std::sync::Arc::new(|key: &[u8]| key.len() as u32));
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+        let _ = ranked.scorer(searcher.segment_reader(0u32), 1.0)?;
+        let mut kept = sink.take_strings();
+        kept.sort();
+        let mut plain = AutomatonWeight::new(field, PrefixedByA);
+        let all = super::MatchedTermsSink::new();
+        plain.set_matched_terms_sink(all.clone());
+        let _ = plain.scorer(searcher.segment_reader(0u32), 1.0)?;
+        let mut expected = all.take_strings();
+        expected.sort();
+        assert_eq!(kept, expected);
+        assert!(!sink.is_truncated());
         Ok(())
     }
 
