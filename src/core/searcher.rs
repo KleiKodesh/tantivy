@@ -246,6 +246,52 @@ impl Searcher {
     }
 }
 
+impl Searcher {
+    /// One searcher over the segments of several searchers (e.g. two indexes
+    /// with the same schema in different directories): queries, collectors
+    /// and statistics see the union of their segments, as one index with
+    /// more segments. Every part keeps its segments alive. Each part's schema
+    /// must start with the first part's fields, unchanged (a part may add
+    /// fields after them, e.g. a stored field only it fills; an error
+    /// otherwise); the union has the first part's schema, so queries use
+    /// those fields. [`Searcher::index`] is the first part's index, and the
+    /// generation is a new one with a fresh id.
+    pub fn union(parts: &[Searcher]) -> crate::Result<Searcher> {
+        let first = parts.first().ok_or_else(|| {
+            crate::TantivyError::InvalidArgument("Searcher::union needs a searcher".to_string())
+        })?;
+        let mut segment_readers = Vec::new();
+        let mut generation_id: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in parts {
+            let mut theirs = part.schema().fields();
+            let prefix = first
+                .schema()
+                .fields()
+                .all(|(field, entry)| theirs.next() == Some((field, entry)));
+            if !prefix {
+                return Err(crate::TantivyError::SchemaError(
+                    "Searcher::union: a searcher's schema does not extend the first one's"
+                        .to_string(),
+                ));
+            }
+            generation_id =
+                (generation_id ^ part.generation().generation_id()).wrapping_mul(0x0100_0000_01b3);
+            segment_readers.extend(part.segment_readers().iter().cloned());
+        }
+        let generation = crate::Inventory::default().track(
+            SearcherGeneration::from_segment_readers(&segment_readers, generation_id),
+        );
+        let inner = SearcherInner::new(
+            first.schema().clone(),
+            first.index().clone(),
+            segment_readers,
+            generation,
+            crate::store::DOCSTORE_CACHE_CAPACITY,
+        )?;
+        Ok(Searcher::from(Arc::new(inner)))
+    }
+}
+
 impl From<Arc<SearcherInner>> for Searcher {
     fn from(inner: Arc<SearcherInner>) -> Self {
         Searcher { inner }
@@ -304,5 +350,46 @@ impl fmt::Debug for Searcher {
             .map(SegmentReader::segment_id)
             .collect::<Vec<_>>();
         write!(f, "Searcher({segment_ids:?})")
+    }
+}
+
+#[cfg(test)]
+mod union_tests {
+    use crate::collector::Count;
+    use crate::query::TermQuery;
+    use crate::schema::{IndexRecordOption, Schema, STRING};
+    use crate::{doc, Index, IndexWriter, Searcher, Term};
+
+    #[test]
+    fn union_searches_the_segments_of_both_indexes() -> crate::Result<()> {
+        let mut builder = Schema::builder();
+        let f = builder.add_text_field("f", STRING);
+        let schema = builder.build();
+        let make = |n: usize| -> crate::Result<Index> {
+            let index = Index::create_in_ram(schema.clone());
+            let mut w: IndexWriter = index.writer_for_tests()?;
+            for _ in 0..n {
+                w.add_document(doc!(f => "a"))?;
+            }
+            w.commit()?;
+            Ok(index)
+        };
+        let (a, b) = (make(2)?, make(3)?);
+        let union = Searcher::union(&[a.reader()?.searcher(), b.reader()?.searcher()])?;
+        assert_eq!(union.segment_readers().len(), 2);
+        let q = TermQuery::new(Term::from_field_text(f, "a"), IndexRecordOption::Basic);
+        assert_eq!(union.search(&q, &Count)?, 5);
+        assert_eq!(union.doc_freq(&Term::from_field_text(f, "a"))?, 5);
+
+        let mut extended = Schema::builder();
+        extended.add_text_field("f", STRING);
+        extended.add_text_field("extra", crate::schema::STORED);
+        let d = Index::create_in_ram(extended.build());
+        assert!(Searcher::union(&[a.reader()?.searcher(), d.reader()?.searcher()]).is_ok());
+        let mut other = Schema::builder();
+        other.add_text_field("g", STRING);
+        let c = Index::create_in_ram(other.build());
+        assert!(Searcher::union(&[a.reader()?.searcher(), c.reader()?.searcher()]).is_err());
+        Ok(())
     }
 }
