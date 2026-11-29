@@ -152,6 +152,15 @@ impl DocIdMapping {
             .collect()
     }
 
+    /// True when every document keeps its doc id (the documents were added in the order the
+    /// mapping sorts them into).
+    pub(crate) fn is_identity(&self) -> bool {
+        self.new_doc_id_to_old
+            .iter()
+            .enumerate()
+            .all(|(new_doc_id, &old_doc_id)| new_doc_id as DocId == old_doc_id)
+    }
+
     /// Returns the number of documents in the mapping.
     pub(crate) fn len(&self) -> usize {
         // new_doc_id_to_old and old_doc_id_to_new have the same length by construction.
@@ -180,7 +189,6 @@ pub(crate) fn expect_field_id_for_sort_field(
 }
 
 // Generates a document mapping in the form of [index new doc_id] -> old doc_id
-// TODO detect if field is already sorted and discard mapping
 pub(crate) fn get_doc_id_mapping_from_field(
     sort_by_field: IndexSortByField,
     segment_writer: &SegmentWriter,
@@ -819,6 +827,78 @@ mod tests_indexsorting {
         }
         assert_eq!(values, vec!["a", "m", "z"]);
 
+        Ok(())
+    }
+
+    /// A segment whose documents arrive already sorted skips the remap (identity mapping) and
+    /// gives the same segment as with the remap: sorted fast field, postings and doc store.
+    #[test]
+    fn test_sorted_input_skips_identity_remap() -> crate::Result<()> {
+        use crate::collector::DocSetCollector;
+        use crate::indexer::IndexWriterOptions;
+        use crate::query::TermQuery;
+        use crate::TantivyDocument;
+
+        fn build(skip: bool, ids: &[u64]) -> crate::Result<Vec<(u64, String, Vec<u32>)>> {
+            let mut schema_builder = Schema::builder();
+            let id_field = schema_builder.add_u64_field("id", FAST);
+            let text_field = schema_builder.add_text_field("text", TEXT | STORED);
+            let index = Index::builder()
+                .schema(schema_builder.build())
+                .settings(IndexSettings {
+                    sort_by_field: Some(IndexSortByField {
+                        field: "id".to_string(),
+                        order: Order::Asc,
+                    }),
+                    ..Default::default()
+                })
+                .create_in_ram()?;
+            let options = IndexWriterOptions::builder()
+                .memory_budget_per_thread(15_000_000)
+                .skip_identity_remap(skip)
+                .build();
+            let mut index_writer = index.writer_with_options::<TantivyDocument>(options)?;
+            for &id in ids {
+                let text = if id % 2 == 0 { "even" } else { "odd" };
+                index_writer
+                    .add_document(doc!(id_field => id, text_field => format!("{text} n{id}")))?;
+            }
+            index_writer.commit()?;
+            let searcher = index.reader()?.searcher();
+            assert_eq!(searcher.segment_readers().len(), 1);
+            let segment_reader = searcher.segment_reader(0);
+            let id_col = segment_reader.fast_fields().u64("id")?;
+            let even = searcher.search(
+                &TermQuery::new(
+                    Term::from_field_text(text_field, "even"),
+                    IndexRecordOption::Basic,
+                ),
+                &DocSetCollector,
+            )?;
+            let mut even: Vec<u32> = even.into_iter().map(|addr| addr.doc_id).collect();
+            even.sort_unstable();
+            let mut out = Vec::new();
+            for doc in 0..segment_reader.max_doc() {
+                let stored: TantivyDocument = searcher.doc(DocAddress::new(0, doc))?;
+                let text = stored
+                    .get_first(text_field)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                out.push((id_col.first(doc).unwrap(), text, even.clone()));
+            }
+            Ok(out)
+        }
+
+        let sorted = [1u64, 2, 3, 5, 8, 13];
+        let skipped = build(true, &sorted)?;
+        assert_eq!(skipped, build(false, &sorted)?);
+        assert_eq!(skipped.iter().map(|row| row.0).collect::<Vec<_>>(), sorted);
+        assert_eq!(skipped[1].1, "even n2");
+        assert_eq!(skipped[0].2, vec![1, 4]);
+        // unsorted input still goes through the remap
+        assert_eq!(build(true, &[8, 3, 13, 1, 5, 2])?, skipped);
         Ok(())
     }
 }

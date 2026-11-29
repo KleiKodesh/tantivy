@@ -72,6 +72,11 @@ pub struct IndexWriterOptions {
     /// since a caller waits for them. Best effort: ignored where the OS has
     /// no such mode or refuses it.
     low_priority_threads: bool,
+    #[builder(default = true)]
+    /// With a `sort_by_field` index, a worker whose segment's documents arrived already in
+    /// sort order writes them as they are, skipping the sort's doc id remap (same segment,
+    /// less work). `false` always remaps. No effect on an index without `sort_by_field`.
+    skip_identity_remap: bool,
 }
 
 /// A live handle on an [`IndexWriter`]'s memory budget per indexing thread
@@ -228,9 +233,11 @@ fn index_documents<D: Document>(
     grouped_document_iterator: &mut dyn Iterator<Item = AddBatch<D>>,
     segment_updater: &SegmentUpdater,
     mut delete_cursor: DeleteCursor,
+    skip_identity_remap: bool,
 ) -> crate::Result<()> {
     let mut segment_writer =
         SegmentWriter::for_segment(memory_budget.per_thread(), segment.clone())?;
+    segment_writer.set_skip_identity_remap(skip_identity_remap);
     let mut flush_for_memory = false;
     for document_group in grouped_document_iterator {
         for doc in document_group {
@@ -493,6 +500,7 @@ impl<D: Document> IndexWriter<D> {
         let mem_budget = self.memory_budget.clone();
         let index = self.index.clone();
         let low_priority = self.options.low_priority_threads;
+        let skip_identity_remap = self.options.skip_identity_remap;
         let join_handle: JoinHandle<crate::Result<()>> = thread::Builder::new()
             .name(format!("thrd-tantivy-index{}", self.worker_id))
             .spawn(move || {
@@ -526,6 +534,7 @@ impl<D: Document> IndexWriter<D> {
                         &mut document_iterator,
                         &segment_updater,
                         delete_cursor.clone(),
+                        skip_identity_remap,
                     )?;
                 }
             })?;

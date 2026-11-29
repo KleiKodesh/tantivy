@@ -36,6 +36,7 @@ pub struct SegmentWriter {
     custom_plugins: Vec<Box<dyn PluginWriter>>,
     pub(crate) doc_opstamps: Vec<Opstamp>,
     schema: Schema,
+    skip_identity_remap: bool,
 }
 
 impl SegmentWriter {
@@ -72,7 +73,16 @@ impl SegmentWriter {
             custom_plugins,
             doc_opstamps: Vec::with_capacity(1_000),
             schema,
+            skip_identity_remap: true,
         })
+    }
+
+    /// When `true` (the default), a doc id mapping that leaves every document in place (the
+    /// documents were added already sorted on the index's sort field) is not applied to the
+    /// postings, fast fields and opstamps: they are written as they are, which is the same
+    /// output without the remap's cost. `false` always applies the mapping.
+    pub(crate) fn set_skip_identity_remap(&mut self, skip: bool) {
+        self.skip_identity_remap = skip;
     }
 
     /// Resolves a custom plugin writer by one of its registered extensions.
@@ -145,15 +155,19 @@ impl SegmentWriter {
 
     fn finalize_inner(self, mapping: Option<&DocIdMapping>) -> crate::Result<Vec<u64>> {
         // Serialize in write order: inverted index, fast fields, store, then custom plugins.
+        // An identity mapping moves nothing: postings, fast fields and opstamps skip the remap.
+        // The doc store and custom plugins still get it (a sorted index's store buffers the
+        // documents in a temp store that the mapping copies into the final one).
+        let remap = mapping.filter(|mapping| !(self.skip_identity_remap && mapping.is_identity()));
         let segment = &self.segment;
-        Box::new(self.inverted_index).serialize(segment, mapping)?;
-        Box::new(self.fast_fields).serialize(segment, mapping)?;
+        Box::new(self.inverted_index).serialize(segment, remap)?;
+        Box::new(self.fast_fields).serialize(segment, remap)?;
         Box::new(self.store_writer).serialize(segment, mapping)?;
         for writer in self.custom_plugins {
             writer.serialize(segment, mapping)?;
         }
 
-        let doc_opstamps = remap_doc_opstamps(self.doc_opstamps, mapping);
+        let doc_opstamps = remap_doc_opstamps(self.doc_opstamps, remap);
         Ok(doc_opstamps)
     }
 
