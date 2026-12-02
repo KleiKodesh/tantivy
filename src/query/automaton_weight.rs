@@ -7,7 +7,7 @@ use common::BitSet;
 use tantivy_fst::Automaton;
 
 use super::phrase_prefix_query::prefix_end;
-use crate::index::SegmentReader;
+use crate::index::{InvertedIndexReader, SegmentReader};
 use crate::postings::TermInfo;
 use crate::query::{BitSetDocSet, ConstScorer, Explanation, Scorer, Weight};
 use crate::schema::{Field, IndexRecordOption};
@@ -255,10 +255,11 @@ where
     /// matching term.
     fn cap_shortest_first(
         &self,
-        dicts: &[&TermDictionary],
+        indexes: &[&InvertedIndexReader],
         cap: usize,
         check_more: bool,
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
+        let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let automaton: &A = &self.automaton;
         let mut walks: Vec<_> = dicts
             .iter()
@@ -286,6 +287,10 @@ where
             let room = cap - kept.len();
             if groups.len() > room {
                 truncated = true;
+                // the cut is decided by doc counts: a group of several terms counts each doc once
+                for group in groups.iter_mut().filter(|g| g.terms.len() > 1) {
+                    group.doc_freq = union_doc_freq(indexes, &group.terms)?;
+                }
                 groups.sort_unstable_by(|a, b| {
                     b.doc_freq
                         .cmp(&a.doc_freq)
@@ -311,9 +316,10 @@ where
     /// left out a matching term.
     fn cap_full_walk(
         &self,
-        dicts: &[&TermDictionary],
+        indexes: &[&InvertedIndexReader],
         cap: usize,
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
+        let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let mut by_form: std::collections::HashMap<Vec<u8>, (u32, usize, StrippedGroup)> =
             std::collections::HashMap::new();
         for dict in dicts {
@@ -340,6 +346,18 @@ where
             }
         }
         let mut slots: Vec<(u32, usize, StrippedGroup)> = by_form.into_values().collect();
+        if slots.len() > cap && cap > 0 {
+            // The slots ranked (rank, length) like the last kept one are cut by their doc
+            // counts: there a slot of several terms counts each doc once.
+            slots.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            let cut = (slots[cap - 1].0, slots[cap - 1].1);
+            for slot in slots
+                .iter_mut()
+                .filter(|s| (s.0, s.1) == cut && s.2.terms.len() > 1)
+            {
+                slot.2.doc_freq = union_doc_freq(indexes, &slot.2.terms)?;
+            }
+        }
         slots.sort_unstable_by(|a, b| {
             (a.0, a.1, std::cmp::Reverse(a.2.doc_freq), &a.2.stripped).cmp(&(
                 b.0,
@@ -358,24 +376,26 @@ where
     /// a matching term.
     fn capped_terms(
         &self,
-        dicts: &[&TermDictionary],
+        indexes: &[&InvertedIndexReader],
         cap: usize,
     ) -> io::Result<(Vec<Vec<u8>>, bool)> {
+        let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
+        let dicts = dicts.as_slice();
         let (mut slots, mut truncated) = if self.uses_shortest_first_walk() {
             let check_more = self.matched_terms_sink.is_some() || dicts.len() > 1;
-            self.cap_shortest_first(dicts, cap, check_more)?
+            self.cap_shortest_first(indexes, cap, check_more)?
         } else if self.json_path_bytes.is_none() {
             // A rank only decides which terms a full cap leaves out: walk
             // shortest first, and only when the cap overflows walk it all and
             // sort by rank.
-            let (slots, truncated) = self.cap_shortest_first(dicts, cap, true)?;
+            let (slots, truncated) = self.cap_shortest_first(indexes, cap, true)?;
             if truncated {
-                self.cap_full_walk(dicts, cap)?
+                self.cap_full_walk(indexes, cap)?
             } else {
                 (slots, truncated)
             }
         } else {
-            self.cap_full_walk(dicts, cap)?
+            self.cap_full_walk(indexes, cap)?
         };
         // Pinned terms always keep a slot (taken from the worst kept slot).
         for pin in &self.pinned_terms {
@@ -435,9 +455,9 @@ where
                         .map_err(|err| err.to_string())?,
                 );
             }
-            let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
+            let refs: Vec<&InvertedIndexReader> = indexes.iter().map(|i| &**i).collect();
             let (terms, truncated) = self
-                .capped_terms(&dicts, cap)
+                .capped_terms(&refs, cap)
                 .map_err(|err| err.to_string())?;
             Ok(GlobalTerms { terms, truncated })
         });
@@ -448,7 +468,8 @@ where
 
     /// Every term the automaton matches in `term_dict`, capped and reported
     /// to the sink as configured.
-    fn matched_terms(&self, term_dict: &TermDictionary) -> io::Result<Vec<TermInfo>> {
+    fn matched_terms(&self, inverted: &InvertedIndexReader) -> io::Result<Vec<TermInfo>> {
+        let term_dict = inverted.terms();
         if let Some(cap) = self.max_expansions {
             let local;
             let (kept, truncated): (&[Vec<u8>], bool) = match &self.cap_segments {
@@ -457,7 +478,7 @@ where
                     (&global.terms, global.truncated)
                 }
                 None => {
-                    local = self.capped_terms(&[term_dict], cap)?;
+                    local = self.capped_terms(&[inverted], cap)?;
                     (&local.0, local.1)
                 }
             };
@@ -540,7 +561,7 @@ where
     /// (kept) matched terms are also copied into it.
     pub fn get_match_term_infos(&self, reader: &SegmentReader) -> crate::Result<Vec<TermInfo>> {
         let inverted_index = reader.inverted_index(self.field)?;
-        Ok(self.matched_terms(inverted_index.terms())?)
+        Ok(self.matched_terms(&inverted_index)?)
     }
 
     /// The field this weight searches.
@@ -558,8 +579,7 @@ where
         let max_doc = reader.max_doc();
         let mut doc_bitset = BitSet::with_max_value(max_doc);
         let inverted_index = reader.inverted_index(self.field)?;
-        let term_dict = inverted_index.terms();
-        for term_info in self.matched_terms(term_dict)? {
+        for term_info in self.matched_terms(&inverted_index)? {
             let mut block_segment_postings = inverted_index
                 .read_block_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?;
             loop {
@@ -596,6 +616,34 @@ struct StrippedGroup {
     stripped: Vec<u8>,
     doc_freq: u64,
     terms: Vec<Vec<u8>>,
+}
+
+/// The docs holding any of `terms` (one zero-width-stripped form), each
+/// counted once, summed over `indexes` (segments hold disjoint docs).
+fn union_doc_freq(indexes: &[&InvertedIndexReader], terms: &[Vec<u8>]) -> io::Result<u64> {
+    let mut total = 0u64;
+    for inverted in indexes {
+        let mut docs: Vec<crate::DocId> = Vec::new();
+        for term in terms {
+            let Some(info) = inverted.terms().get(term)? else {
+                continue;
+            };
+            let mut postings =
+                inverted.read_block_postings_from_terminfo(&info, IndexRecordOption::Basic)?;
+            loop {
+                let block = postings.docs();
+                if block.is_empty() {
+                    break;
+                }
+                docs.extend_from_slice(block);
+                postings.advance();
+            }
+        }
+        docs.sort_unstable();
+        docs.dedup();
+        total += docs.len() as u64;
+    }
+    Ok(total)
 }
 
 /// Groups a level's terms by their zero-width-stripped form, keeping the
@@ -835,6 +883,37 @@ mod tests {
             kept,
             vec!["a\"bc".to_string(), "abc".to_string(), "abd".to_string()]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_automaton_weight_zero_width_slot_counts_each_doc_once() -> crate::Result<()> {
+        // "abc" and "a\"bc" are one slot held by ONE doc (both forms in it);
+        // "abb" is one slot held by one doc. With cap 1 the slots tie on one
+        // doc each and "abb" sorts first: summing the variants' doc counts
+        // (2) would wrongly keep the "abc" slot.
+        let mut schema = Schema::builder();
+        let title = schema.add_text_field("title", STRING);
+        let index = Index::create_in_ram(schema.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        index_writer.add_document(doc!(title=>"abc", title=>"a\"bc"))?;
+        index_writer.add_document(doc!(title=>"abb"))?;
+        index_writer.commit()?;
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+
+        let mut automaton_weight = AutomatonWeight::new(title, PrefixedByA);
+        let sink = super::MatchedTermsSink::new();
+        automaton_weight.set_matched_terms_sink(sink.clone());
+        automaton_weight.set_max_expansions(1);
+        automaton_weight.set_zero_width_chars(crate::termdict::ZeroWidthChars::new(b"\""));
+        let _ = automaton_weight.scorer(searcher.segment_reader(0u32), 1.0)?;
+        assert_eq!(sink.take_strings(), vec!["abb".to_string()]);
+
+        // the full-walk path (a rank is set) counts the same way
+        automaton_weight.set_expansion_rank(std::sync::Arc::new(|_key: &[u8]| 0));
+        let _ = automaton_weight.scorer(searcher.segment_reader(0u32), 1.0)?;
+        assert_eq!(sink.take_strings(), vec!["abb".to_string()]);
         Ok(())
     }
 
