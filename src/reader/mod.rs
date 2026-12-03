@@ -9,8 +9,9 @@ pub use warming::Warmer;
 use self::warming::WarmingState;
 use crate::core::searcher::{SearcherGeneration, SearcherInner};
 use crate::directory::{Directory, WatchCallback, WatchHandle, META_LOCK};
+use crate::schema::document::Document;
 use crate::store::DOCSTORE_CACHE_CAPACITY;
-use crate::{Index, Inventory, Searcher, SegmentReader, TrackedObject};
+use crate::{Index, IndexWriter, Inventory, Searcher, SegmentReader, TrackedObject};
 
 /// Defines when a new version of the index should be reloaded.
 ///
@@ -229,6 +230,24 @@ impl InnerIndexReader {
         searcher_generation_inventory: &Inventory<SearcherGeneration>,
     ) -> crate::Result<Arc<SearcherInner>> {
         let segment_readers = Self::open_segment_readers(index)?;
+        Self::create_searcher_from(
+            index,
+            segment_readers,
+            doc_store_cache_num_blocks,
+            warming_state,
+            searcher_generation_counter,
+            searcher_generation_inventory,
+        )
+    }
+
+    fn create_searcher_from(
+        index: &Index,
+        segment_readers: Vec<SegmentReader>,
+        doc_store_cache_num_blocks: usize,
+        warming_state: &WarmingState,
+        searcher_generation_counter: &Arc<AtomicU64>,
+        searcher_generation_inventory: &Inventory<SearcherGeneration>,
+    ) -> crate::Result<Arc<SearcherInner>> {
         let searcher_generation = Self::track_segment_readers_in_inventory(
             &segment_readers,
             searcher_generation_counter,
@@ -251,6 +270,21 @@ impl InnerIndexReader {
     fn reload(&self) -> crate::Result<()> {
         let searcher = Self::create_searcher(
             &self.index,
+            self.doc_store_cache_num_blocks,
+            &self.warming_state,
+            &self.searcher_generation_counter,
+            &self.searcher_generation_inventory,
+        )?;
+
+        self.searcher.store(searcher);
+
+        Ok(())
+    }
+
+    fn reload_with(&self, segment_readers: Vec<SegmentReader>) -> crate::Result<()> {
+        let searcher = Self::create_searcher_from(
+            &self.index,
+            segment_readers,
             self.doc_store_cache_num_blocks,
             &self.warming_state,
             &self.searcher_generation_counter,
@@ -303,6 +337,26 @@ impl IndexReader {
     /// example).
     pub fn reload(&self) -> crate::Result<()> {
         self.inner.reload()
+    }
+
+    /// Update searchers so that they reflect every segment `writer` tracks: the last
+    /// commit plus the segments written since and not committed yet (near-real-time
+    /// search). Call [`IndexWriter::flush`] first to turn the pending documents into
+    /// segments.
+    ///
+    /// `writer` must be a writer of this reader's index. The view lasts until the next
+    /// reload: a plain [`reload()`](Self::reload) (also the automatic one of
+    /// [`ReloadPolicy::OnCommitWithDelay`]) goes back to the last commit, so a reader used
+    /// this way should be built with [`ReloadPolicy::Manual`].
+    ///
+    /// Uncommitted segments are not durable: after a crash or a rollback they are gone,
+    /// while a searcher obtained earlier keeps reading the files it has open.
+    ///
+    /// Deletes queued in the writer are applied to this view as a commit would apply them,
+    /// in memory only (no delete file is written before the commit).
+    pub fn reload_from_writer<D: Document>(&self, writer: &IndexWriter<D>) -> crate::Result<()> {
+        let segment_readers = writer.open_segment_readers()?;
+        self.inner.reload_with(segment_readers)
     }
 
     /// Returns a searcher

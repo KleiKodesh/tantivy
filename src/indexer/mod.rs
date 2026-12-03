@@ -31,6 +31,9 @@ pub(crate) mod single_segment_index_writer;
 mod stamper;
 pub mod thread_priority;
 
+#[cfg(test)]
+mod flush_tests;
+
 use crossbeam_channel as channel;
 use smallvec::SmallVec;
 

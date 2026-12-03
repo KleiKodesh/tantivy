@@ -386,6 +386,11 @@ impl SegmentUpdater {
         })
     }
 
+    /// One consistent snapshot of every tracked segment, committed or not.
+    pub(crate) fn segment_entries(&self) -> Vec<SegmentEntry> {
+        self.segment_manager.segment_entries()
+    }
+
     /// Orders `SegmentManager` to remove all segments
     pub(crate) fn remove_all_segments(&self) {
         self.segment_manager.remove_all_segments();

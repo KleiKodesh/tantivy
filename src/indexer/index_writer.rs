@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::thread;
 use std::thread::JoinHandle;
 
-use common::BitSet;
+use common::{BitSet, ReadOnlyBitSet};
 use smallvec::smallvec;
 
 use super::operation::{AddOperation, UserOperation};
@@ -12,7 +12,7 @@ use super::segment_updater::SegmentUpdater;
 use super::{AddBatch, AddBatchReceiver, AddBatchSender, PreparedCommit};
 use crate::directory::{DirectoryLock, GarbageCollectionResult, TerminatingWrite};
 use crate::error::TantivyError;
-use crate::fastfield::write_alive_bitset;
+use crate::fastfield::{write_alive_bitset, AliveBitSet};
 use crate::index::{Index, Segment, SegmentComponent, SegmentId, SegmentMeta, SegmentReader};
 use crate::indexer::delete_queue::{DeleteCursor, DeleteQueue};
 use crate::indexer::doc_opstamp_mapping::DocToOpstampMapping;
@@ -741,19 +741,7 @@ impl<D: Document> IndexWriter<D> {
         // committed segments.
         debug!("Preparing commit");
 
-        // this will drop the current document channel
-        // and recreate a new one.
-        self.recreate_document_channel();
-
-        let former_workers_join_handle = std::mem::take(&mut self.workers_join_handle);
-
-        for worker_handle in former_workers_join_handle {
-            let indexing_worker_result = worker_handle
-                .join()
-                .map_err(|e| TantivyError::ErrorInThread(format!("{e:?}")))?;
-            indexing_worker_result?;
-            self.add_indexing_worker()?;
-        }
+        self.flush()?;
 
         let commit_opstamp = self.stamper.stamp();
         let prepared_commit = PreparedCommit::new(self, commit_opstamp);
@@ -788,6 +776,84 @@ impl<D: Document> IndexWriter<D> {
     /// example).
     pub fn commit(&mut self) -> crate::Result<Opstamp> {
         self.prepare_commit()?.commit()
+    }
+
+    /// Writes every pending document to segments on disk, without committing.
+    ///
+    /// The documents added so far are sent to the indexing workers, which finish their
+    /// current segments and register them as uncommitted (the first half of a commit).
+    /// Nothing is published: `meta.json` is untouched, and after a crash or a
+    /// [`rollback`](Self::rollback) the index is back at its last commit.
+    ///
+    /// Together with
+    /// [`IndexReader::reload_from_writer`](crate::IndexReader::reload_from_writer) this
+    /// gives near-real-time search: the documents become searchable in this process
+    /// before they are committed.
+    ///
+    /// Each call that has pending documents creates at least one segment per busy worker,
+    /// so calling it very often produces many small segments.
+    pub fn flush(&mut self) -> crate::Result<()> {
+        // this will drop the current document channel
+        // and recreate a new one.
+        self.recreate_document_channel();
+
+        let former_workers_join_handle = std::mem::take(&mut self.workers_join_handle);
+
+        for worker_handle in former_workers_join_handle {
+            let indexing_worker_result = worker_handle
+                .join()
+                .map_err(|e| TantivyError::ErrorInThread(format!("{e:?}")))?;
+            indexing_worker_result?;
+            self.add_indexing_worker()?;
+        }
+        Ok(())
+    }
+
+    /// Opens a reader on every segment this writer tracks, committed or not (see
+    /// [`IndexReader::reload_from_writer`](crate::IndexReader::reload_from_writer)).
+    ///
+    /// The segment entries are one consistent snapshot of the segment manager. Holding
+    /// them keeps their `SegmentMeta` alive, so the garbage collector cannot remove a
+    /// file before it is opened, even if a merge replaces the segment meanwhile.
+    ///
+    /// Deletes are applied as a commit would apply them, but in memory only: nothing is
+    /// written, and the writer's own entries (these are copies) are left as they are.
+    pub(crate) fn open_segment_readers(&self) -> crate::Result<Vec<SegmentReader>> {
+        let mut segment_entries = self.segment_updater.segment_entries();
+        // the order of a commit's `meta.json`
+        segment_entries.sort_by_key(|entry| std::cmp::Reverse(entry.meta().max_doc()));
+        let segment_readers: crate::Result<Vec<SegmentReader>> = segment_entries
+            .iter_mut()
+            .map(|entry| {
+                let segment = self.index.segment(entry.meta().clone());
+                // deletes applied when the segment was flushed live in memory until a commit
+                let mut alive_bitset: Option<BitSet> = entry.alive_bitset().cloned();
+                if entry.delete_cursor().get().is_some() {
+                    // deletes queued after the segment was written: every document of
+                    // the segment is older than them (see `advance_deletes`)
+                    let segment_reader = SegmentReader::open(&segment)?;
+                    let mut bitset = alive_bitset.take().unwrap_or_else(|| {
+                        BitSet::with_max_value_and_full(segment_reader.max_doc())
+                    });
+                    compute_deleted_bitset(
+                        &mut bitset,
+                        &segment_reader,
+                        entry.delete_cursor(),
+                        &DocToOpstampMapping::None,
+                        Opstamp::MAX,
+                    )?;
+                    alive_bitset = Some(bitset);
+                }
+                let alive_bitset = alive_bitset
+                    .as_ref()
+                    .map(|bitset| AliveBitSet::from(ReadOnlyBitSet::from(bitset)));
+                SegmentReader::open_with_custom_alive_set(&segment, alive_bitset)
+            })
+            .collect();
+        let mut segment_readers = segment_readers?;
+        // a commit drops a segment with no document left
+        segment_readers.retain(|segment_reader| segment_reader.num_docs() > 0);
+        Ok(segment_readers)
     }
 
     pub(crate) fn segment_updater(&self) -> &SegmentUpdater {
