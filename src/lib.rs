@@ -213,7 +213,9 @@ mod reader;
 #[cfg(feature = "mmap")]
 mod compat_tests;
 
-pub use self::reader::{IndexReader, IndexReaderBuilder, ReloadPolicy, Warmer};
+pub use self::reader::{
+    warm_pages, IndexReader, IndexReaderBuilder, PageWarmer, ReloadPolicy, Warmer,
+};
 pub mod snippet;
 
 use std::fmt;

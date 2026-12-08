@@ -1,9 +1,11 @@
+mod page_warmer;
 mod warming;
 
 use std::sync::atomic::AtomicU64;
 use std::sync::{atomic, Arc, Weak};
 
 use arc_swap::ArcSwap;
+pub use page_warmer::{warm_pages, PageWarmer};
 pub use warming::Warmer;
 
 use self::warming::WarmingState;
