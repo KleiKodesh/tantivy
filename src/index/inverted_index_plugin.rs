@@ -256,7 +256,7 @@ impl InvertedIndexPluginWriter {
                                 &mut self.per_field_text_analyzers[field.field_id() as usize];
                             text_analyzer.token_stream(text)
                         } else if let Some(tok_str) = value.into_pre_tokenized_text() {
-                            BoxTokenStream::new(PreTokenizedStream::from(*tok_str.clone()))
+                            BoxTokenStream::new(PreTokenizedStream::from(*tok_str))
                         } else {
                             continue;
                         };

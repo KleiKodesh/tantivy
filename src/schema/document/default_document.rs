@@ -338,18 +338,34 @@ impl CompactDoc {
         T::deserialize(&mut cursor)
     }
 
-    /// Reads a pre-tokenized value written by `write_pre_tok_into`.
+    /// Reads a pre-tokenized value written by `write_pre_tok_into`. Its strings are read
+    /// without a UTF-8 check: they were `&str` when written and `node_data` is not writable
+    /// outside the crate (as in `get_str`).
     fn read_pre_tok(&self, addr: Addr) -> io::Result<PreTokenizedString> {
-        let mut cursor = std::io::Cursor::new(&self.node_data[addr as usize..]);
-        let text = String::deserialize(&mut cursor)?;
-        let count = VInt::deserialize(&mut cursor)?.0 as usize;
+        let data = &self.node_data[..];
+        let mut at = addr as usize;
+        let vint = |at: &mut usize| -> usize {
+            let (v, n) = read_u32_vint_no_advance(&data[*at..]);
+            *at += n;
+            v as usize
+        };
+        let string = |at: &mut usize, len: usize| -> String {
+            let bytes = &data[*at..*at + len];
+            *at += len;
+            // SAFETY: written from a `&str` by `write_pre_tok_into`.
+            unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned()
+        };
+        let len = vint(&mut at);
+        let text = string(&mut at, len);
+        let count = vint(&mut at);
         let mut tokens = Vec::with_capacity(count);
         for _ in 0..count {
-            let offset_from = VInt::deserialize(&mut cursor)?.0 as usize;
-            let offset_to = VInt::deserialize(&mut cursor)?.0 as usize;
-            let position = VInt::deserialize(&mut cursor)?.0 as usize;
-            let position_length = VInt::deserialize(&mut cursor)?.0 as usize;
-            let text = String::deserialize(&mut cursor)?;
+            let offset_from = vint(&mut at);
+            let offset_to = vint(&mut at);
+            let position = vint(&mut at);
+            let position_length = vint(&mut at);
+            let len = vint(&mut at);
+            let text = string(&mut at, len);
             tokens.push(Token { offset_from, offset_to, position, text, position_length });
         }
         Ok(PreTokenizedString { text, tokens })
@@ -385,14 +401,20 @@ fn write_bytes_into(vec: &mut Vec<u8>, data: &[u8]) -> u32 {
 /// goes through JSON and was most of the indexing threads' time for pre-tokenized documents.
 fn write_pre_tok_into(vec: &mut Vec<u8>, value: &PreTokenizedString) -> u32 {
     let pos = vec.len() as u32;
-    value.text.serialize(vec).unwrap();
-    VInt(value.tokens.len() as u64).serialize(vec).unwrap();
+    let mut buf = [0u8; 8];
+    let mut vint = |vec: &mut Vec<u8>, v: usize| {
+        vec.extend_from_slice(serialize_vint_u32(v as u32, &mut buf));
+    };
+    vint(vec, value.text.len());
+    vec.extend_from_slice(value.text.as_bytes());
+    vint(vec, value.tokens.len());
     for token in &value.tokens {
-        VInt(token.offset_from as u64).serialize(vec).unwrap();
-        VInt(token.offset_to as u64).serialize(vec).unwrap();
-        VInt(token.position as u64).serialize(vec).unwrap();
-        VInt(token.position_length as u64).serialize(vec).unwrap();
-        token.text.serialize(vec).unwrap();
+        vint(vec, token.offset_from);
+        vint(vec, token.offset_to);
+        vint(vec, token.position);
+        vint(vec, token.position_length);
+        vint(vec, token.text.len());
+        vec.extend_from_slice(token.text.as_bytes());
     }
     pos
 }
