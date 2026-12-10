@@ -13,7 +13,7 @@ use crate::schema::document::{
 };
 use crate::schema::field_type::ValueParsingError;
 use crate::schema::{Facet, Field, FieldType, NamedFieldDocument, OwnedValue, Schema};
-use crate::tokenizer::PreTokenizedString;
+use crate::tokenizer::{PreTokenizedString, Token};
 
 #[repr(C, packed)]
 #[derive(Debug, Clone)]
@@ -268,7 +268,7 @@ impl CompactDoc {
                 write_into(&mut self.node_data, date.into_timestamp_nanos())
             }
             ReferenceValueLeaf::IpAddr(num) => write_into(&mut self.node_data, num.to_u128()),
-            ReferenceValueLeaf::PreTokStr(pre_tok) => write_into(&mut self.node_data, *pre_tok),
+            ReferenceValueLeaf::PreTokStr(pre_tok) => write_pre_tok_into(&mut self.node_data, &pre_tok),
         };
         ValueAddr { type_id, val_addr }
     }
@@ -338,6 +338,23 @@ impl CompactDoc {
         T::deserialize(&mut cursor)
     }
 
+    /// Reads a pre-tokenized value written by `write_pre_tok_into`.
+    fn read_pre_tok(&self, addr: Addr) -> io::Result<PreTokenizedString> {
+        let mut cursor = std::io::Cursor::new(&self.node_data[addr as usize..]);
+        let text = String::deserialize(&mut cursor)?;
+        let count = VInt::deserialize(&mut cursor)?.0 as usize;
+        let mut tokens = Vec::with_capacity(count);
+        for _ in 0..count {
+            let offset_from = VInt::deserialize(&mut cursor)?.0 as usize;
+            let offset_to = VInt::deserialize(&mut cursor)?.0 as usize;
+            let position = VInt::deserialize(&mut cursor)?.0 as usize;
+            let position_length = VInt::deserialize(&mut cursor)?.0 as usize;
+            let text = String::deserialize(&mut cursor)?;
+            tokens.push(Token { offset_from, offset_to, position, text, position_length });
+        }
+        Ok(PreTokenizedString { text, tokens })
+    }
+
     /// get slice from address. The returned slice is open ended
     fn get_slice(&self, addr: Addr) -> &[u8] {
         &self.node_data[addr as usize..]
@@ -359,6 +376,24 @@ fn write_bytes_into(vec: &mut Vec<u8>, data: &[u8]) -> u32 {
     let len_vint_bytes = serialize_vint_u32(data.len() as u32, &mut buf);
     vec.extend_from_slice(len_vint_bytes);
     vec.extend_from_slice(data);
+    pos
+}
+
+/// Writes a pre-tokenized value in a plain binary layout (text, token count, then each
+/// token's offsets, position, position length and text) and returns its position. Only the
+/// in-memory document uses it: the doc store keeps `PreTokenizedString`'s own encoding, which
+/// goes through JSON and was most of the indexing threads' time for pre-tokenized documents.
+fn write_pre_tok_into(vec: &mut Vec<u8>, value: &PreTokenizedString) -> u32 {
+    let pos = vec.len() as u32;
+    value.text.serialize(vec).unwrap();
+    VInt(value.tokens.len() as u64).serialize(vec).unwrap();
+    for token in &value.tokens {
+        VInt(token.offset_from as u64).serialize(vec).unwrap();
+        VInt(token.offset_to as u64).serialize(vec).unwrap();
+        VInt(token.position as u64).serialize(vec).unwrap();
+        VInt(token.position_length as u64).serialize(vec).unwrap();
+        token.text.serialize(vec).unwrap();
+    }
     pos
 }
 
@@ -481,7 +516,7 @@ impl<'a> CompactDocValue<'a> {
                 .map(Into::into),
             ValueType::PreTokStr => self
                 .container
-                .read_from::<PreTokenizedString>(addr)
+                .read_pre_tok(addr)
                 .map(Into::into)
                 .map(ReferenceValueLeaf::PreTokStr)
                 .map(Into::into),
