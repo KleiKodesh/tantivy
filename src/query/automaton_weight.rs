@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
@@ -7,6 +8,7 @@ use tantivy_fst::Automaton;
 
 use super::phrase_prefix_query::prefix_end;
 use crate::index::{InvertedIndexReader, SegmentReader};
+use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::postings::BlockSegmentPostings;
 use crate::postings::TermInfo;
 use crate::query::{ConstScorer, Explanation, Scorer, Weight};
@@ -427,16 +429,16 @@ where
         cap: usize,
         scopes: Option<&Scopes>,
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
-        let mut by_form: FormSlots = std::collections::HashMap::new();
+        let mut by_form: FormSlots = FormSlots::default();
         for (at, inverted) in indexes.iter().enumerate() {
             let scope = scopes.and_then(|s| s.get(at)).and_then(Option::as_deref);
             for part in self.full_walk_parts(inverted, at as u32, scope)? {
                 for (form, (rank, chars, group)) in part {
                     match by_form.entry(form) {
-                        std::collections::hash_map::Entry::Vacant(slot) => {
+                        Entry::Vacant(slot) => {
                             slot.insert((rank, chars, group));
                         }
-                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        Entry::Occupied(mut slot) => {
                             let slot = slot.get_mut();
                             slot.0 = slot.0.min(rank);
                             slot.2.merge(group);
@@ -619,7 +621,9 @@ where
                 }
             }
             let mut infos = Vec::with_capacity(kept.len());
-            let mut sink = self.matched_terms_sink.as_ref().map(|s| s.lock());
+            // the sink's terms, added in one sorted batch (not one tree insert each)
+            let mut sink: Option<Vec<Vec<u8>>> =
+                self.matched_terms_sink.as_ref().map(|_| Vec::with_capacity(kept.len()));
             for (key, walked) in kept {
                 // the walk's own info when it read this dictionary, else a lookup
                 let info = match (walked, at) {
@@ -632,9 +636,13 @@ where
                 if let Some(info) = info {
                     infos.push(info);
                     if let Some(sink) = sink.as_mut() {
-                        sink.insert(key.clone());
+                        sink.push(key.clone());
                     }
                 }
+            }
+            if let (Some(store), Some(keys)) = (&self.matched_terms_sink, sink) {
+                let mut batch: BTreeSet<Vec<u8>> = keys.into_iter().collect();
+                store.lock().append(&mut batch);
             }
             return Ok(infos);
         }
@@ -675,9 +683,6 @@ where
         term_stream_builder.into_stream()
     }
 
-    /// The slots of one full walk of `term_dict`: one walk per key range
-    /// (ranges of equal term counts, split at term ordinals) on the current
-    /// rayon pool when the dictionary is large, else one walk.
     /// Each segment's scope (see [`set_term_scope`](Self::set_term_scope)),
     /// None when no scope is set.
     fn scopes_of(&self, segments: &[SegmentReader]) -> crate::Result<Option<Scopes>> {
@@ -691,6 +696,12 @@ where
         Ok(Some(out))
     }
 
+    /// The slots of one full walk of `term_dict`: one walk per key range
+    /// (ranges of equal term counts, split at term ordinals) on the current
+    /// rayon pool when the dictionary is large, else one walk. The matches
+    /// are not spread like the terms (a word's neighbours cluster in a few
+    /// ranges), so there are [`WALK_PARTS_PER_THREAD`] ranges per thread:
+    /// the threads that finish early take the ranges left.
     fn full_walk_parts(
         &self,
         inverted: &InvertedIndexReader,
@@ -698,9 +709,10 @@ where
         scope: Option<&[(DocId, DocId)]>,
     ) -> io::Result<Vec<FormSlots>> {
         let term_dict = inverted.terms();
-        let parts = rayon::current_num_threads();
+        let threads = rayon::current_num_threads();
+        let parts = threads * WALK_PARTS_PER_THREAD;
         let terms = term_dict.num_terms();
-        if parts < 2 || terms < PARALLEL_WALK_MIN_TERMS || self.json_path_bytes.is_some() {
+        if threads < 2 || terms < PARALLEL_WALK_MIN_TERMS || self.json_path_bytes.is_some() {
             return Ok(vec![self.full_walk_range(inverted, at, None, None, scope)?]);
         }
         let mut bounds: Vec<Vec<u8>> = Vec::with_capacity(parts - 1);
@@ -739,7 +751,7 @@ where
         scope: Option<&[(DocId, DocId)]>,
     ) -> io::Result<FormSlots> {
         let term_dict = inverted.terms();
-        let mut by_form: FormSlots = std::collections::HashMap::new();
+        let mut by_form: FormSlots = FormSlots::default();
         let mut stream = match (ge, lt) {
             (None, None) => self.automaton_stream_with_keys(term_dict)?,
             _ => {
@@ -762,13 +774,18 @@ where
             }
             let key = stream.key();
             let rank = self.expansion_rank.as_ref().map(|r| r(key)).unwrap_or(0);
+            let form = self.zero_width.strip(key);
+            // a form seen before is found by its borrowed bytes (no copy per term)
+            if let Some(slot) = by_form.get_mut(form.as_ref()) {
+                slot.0 = slot.0.min(rank);
+                slot.2.add_new_read(key, at, stream.value());
+                continue;
+            }
             let chars = self.zero_width.term_len(key);
-            let form = self.zero_width.strip(key).into_owned();
-            let slot = by_form
-                .entry(form)
-                .or_insert_with_key(|form| (u32::MAX, chars, StrippedGroup::new(form.clone())));
-            slot.0 = slot.0.min(rank);
-            slot.2.add_read(key, at, stream.value());
+            let form = form.into_owned();
+            let mut group = StrippedGroup::new(form.clone());
+            group.add_new_read(key, at, stream.value());
+            by_form.insert(form, (rank, chars, group));
         }
         Ok(by_form)
     }
@@ -813,16 +830,9 @@ where
     A::State: Clone,
 {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
-        let max_doc = reader.max_doc();
         let inverted_index = reader.inverted_index(self.field)?;
-        let mut postings = Vec::new();
-        for term_info in self.matched_terms(reader, &inverted_index)? {
-            postings.push(
-                inverted_index
-                    .read_block_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?,
-            );
-        }
-        let docs = WindowedTermUnion::new(postings, max_doc);
+        let infos = self.matched_terms(reader, &inverted_index)?;
+        let docs = WindowedTermUnion::open(&inverted_index, &infos, reader.max_doc())?;
         Ok(Box::new(ConstScorer::new(docs, boost)))
     }
 
@@ -839,12 +849,20 @@ where
 }
 
 /// A full walk's slots by zero-width-stripped form: (best rank, length, group).
-type FormSlots = std::collections::HashMap<Vec<u8>, (u32, usize, StrippedGroup)>;
+/// (Keyed by a fast hash: the slots are sorted by their own keys afterwards,
+/// so no result depends on the map's order.)
+type FormSlots = rustc_hash::FxHashMap<Vec<u8>, (u32, usize, StrippedGroup)>;
 
 /// A dictionary of fewer terms is walked in one piece (the split's own reads
 /// and threads would cost more than the walk saves).
 /// (The crate's tests split every dictionary, so the cap tests run on the split walk.)
 const PARALLEL_WALK_MIN_TERMS: usize = if cfg!(test) { 2 } else { 200_000 };
+
+/// Key ranges per pool thread in a split full walk (see
+/// `AutomatonWeight::full_walk_parts`): with one range per thread, the
+/// fuzzy2-common walk's ranges held 1,988 / 2,366 / 3,209 / 10,255 of its
+/// 17,818 matches, and the last range alone set the walk's time.
+const WALK_PARTS_PER_THREAD: usize = 4;
 
 /// The terms of one shortest-first level that share a zero-width-stripped
 /// form: one expansion slot under a cap.
@@ -874,6 +892,16 @@ impl StrippedGroup {
             infos: Vec::new(),
             exact: false,
         }
+    }
+
+    /// Adds `term`, which the group does not hold yet, as dictionary `at`
+    /// holds it (`info`, read by the walk): one walk of one dictionary
+    /// visits each term once.
+    fn add_new_read(&mut self, term: &[u8], at: u32, info: &TermInfo) {
+        self.doc_freq += u64::from(info.doc_freq);
+        self.terms.push(term.to_vec());
+        self.term_doc_freqs.push(u64::from(info.doc_freq));
+        self.infos.push(Some(vec![(at, info.clone())]));
     }
 
     /// Adds `term` as dictionary `at` holds it (`info`, read by the walk).
@@ -1040,7 +1068,7 @@ fn group_by_stripped(
     level: Vec<(Vec<u8>, TermInfo, u32)>,
     zero_width: crate::termdict::ZeroWidthChars,
 ) -> Vec<StrippedGroup> {
-    let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+    let mut index: rustc_hash::FxHashMap<Vec<u8>, usize> = rustc_hash::FxHashMap::default();
     let mut groups: Vec<StrippedGroup> = Vec::new();
     for (key, info, dict) in level {
         let stripped = zero_width.strip(&key).into_owned();
@@ -1584,10 +1612,21 @@ const UNION_WINDOW: u32 = 1 << 16;
 /// come after reading only the postings blocks of the first window, not every
 /// posting of every matched term (a broad expansion holds millions). Each
 /// posting list is read once, in order, as a whole-segment bitset would.
+///
+/// A list shorter than one compression block is one block, read whole when
+/// it is opened: such lists (most of a broad expansion's terms, e.g. the
+/// vocalized spellings of a word) go straight into one bitset over the
+/// segment, read with one reused reader, and only the longer lists are kept
+/// open and read window by window (a kept open list holds its decode
+/// buffers: thousands of them cost more to allocate, walk and drop than
+/// their docs cost to read).
 struct WindowedTermUnion {
-    /// Each term's postings and the cursor in its loaded block (exhausted
-    /// lists are dropped).
+    /// Each longer term's postings and the cursor in its loaded block
+    /// (exhausted lists are dropped).
     postings: Vec<(BlockSegmentPostings, usize)>,
+    /// The docs of the lists shorter than one block, one bit each over the
+    /// whole segment (empty when there are none).
+    short: Vec<u64>,
     /// The window's docs, one bit each, relative to `start`.
     words: Vec<u64>,
     start: DocId,
@@ -1600,17 +1639,47 @@ struct WindowedTermUnion {
 }
 
 impl WindowedTermUnion {
-    fn new(postings: Vec<BlockSegmentPostings>, max_doc: DocId) -> WindowedTermUnion {
-        let size_hint = postings
+    /// The union of the postings of `infos` (terms of `inverted`).
+    fn open(
+        inverted: &InvertedIndexReader,
+        infos: &[TermInfo],
+        max_doc: DocId,
+    ) -> io::Result<WindowedTermUnion> {
+        let size_hint = infos
             .iter()
-            .fold(0u64, |n, p| n + u64::from(p.doc_freq()))
+            .fold(0u64, |n, info| n + u64::from(info.doc_freq))
             .min(u64::from(max_doc)) as u32;
+        let is_short = |info: &TermInfo| (info.doc_freq as usize) < COMPRESSION_BLOCK_SIZE;
+        let mut postings = Vec::with_capacity(infos.iter().filter(|info| !is_short(info)).count());
+        let mut short: Vec<u64> = Vec::new();
+        let mut reader: Option<BlockSegmentPostings> = None;
+        for info in infos {
+            if !is_short(info) {
+                let list = inverted.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?;
+                if !list.docs().is_empty() {
+                    postings.push((list, 0));
+                }
+                continue;
+            }
+            match reader.as_mut() {
+                Some(reader) => inverted.reset_block_postings_from_terminfo(info, reader)?,
+                None => {
+                    reader = Some(
+                        inverted.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?,
+                    )
+                }
+            }
+            let docs = reader.as_ref().expect("opened above").docs();
+            if short.is_empty() && !docs.is_empty() {
+                short = vec![0u64; (max_doc as usize).div_ceil(64)];
+            }
+            for &doc in docs.iter().filter(|&&doc| doc < max_doc) {
+                short[(doc / 64) as usize] |= 1u64 << (doc % 64);
+            }
+        }
         let mut union = WindowedTermUnion {
-            postings: postings
-                .into_iter()
-                .filter(|p| !p.docs().is_empty())
-                .map(|p| (p, 0))
-                .collect(),
+            postings,
+            short,
             words: vec![0u64; (UNION_WINDOW / 64) as usize],
             start: 0,
             word: 0,
@@ -1620,7 +1689,31 @@ impl WindowedTermUnion {
             size_hint,
         };
         union.doc = union.next_window(0);
-        union
+        Ok(union)
+    }
+
+    /// The first doc of the short lists at or after `from`, when one is
+    /// before `until` (else TERMINATED; the words past `until` are not read).
+    fn next_short(&self, from: DocId, until: DocId) -> DocId {
+        let mut word = (from / 64) as usize;
+        let Some(&first) = self.short.get(word) else {
+            return TERMINATED;
+        };
+        let mut bits = first & (!0u64 << (from % 64));
+        loop {
+            if bits != 0 {
+                let doc = word as DocId * 64 + bits.trailing_zeros();
+                return if doc < until { doc } else { TERMINATED };
+            }
+            word += 1;
+            if word as u64 * 64 >= u64::from(until) {
+                return TERMINATED;
+            }
+            match self.short.get(word) {
+                Some(&next) => bits = next,
+                None => return TERMINATED,
+            }
+        }
     }
 
     /// The smallest doc any list still holds.
@@ -1637,9 +1730,11 @@ impl WindowedTermUnion {
     fn next_window(&mut self, from: DocId) -> DocId {
         let mut from = from;
         loop {
-            let first = self.next_listed().max(from);
+            let listed = self.next_listed().max(from);
+            let first = listed.min(self.next_short(from, listed));
             if first >= self.max_doc || first == TERMINATED {
                 self.postings.clear();
+                self.short = Vec::new();
                 return TERMINATED;
             }
             self.start = first & !(UNION_WINDOW - 1);
@@ -1656,7 +1751,12 @@ impl WindowedTermUnion {
 
     /// Reads every list up to the window's end into `words`.
     fn fill(&mut self) {
-        self.words.iter_mut().for_each(|w| *w = 0);
+        // the short lists' bits of the window, then the longer lists' docs
+        let from = (self.start / 64) as usize;
+        let short = self.short.get(from..).unwrap_or_default();
+        let copied = short.len().min(self.words.len());
+        self.words[..copied].copy_from_slice(&short[..copied]);
+        self.words[copied..].iter_mut().for_each(|w| *w = 0);
         let end = self.start.saturating_add(UNION_WINDOW);
         let start = self.start;
         let words = &mut self.words;
@@ -1797,26 +1897,35 @@ mod windowed_union_tests {
     use crate::{doc, Index, IndexWriter, Term};
 
     /// The windowed union returns exactly the docs a whole-segment bitset
-    /// holds, with advance and with seeks across and inside windows.
+    /// holds, with advance and with seeks across and inside windows; lists
+    /// of every kind: long (several blocks), short (under one block, read
+    /// into the segment bitset) spread over windows, one block exactly, a
+    /// single doc at the end.
     #[test]
     fn same_docs_as_a_bitset() -> crate::Result<()> {
         let mut schema = Schema::builder();
         let f = schema.add_text_field("t", STRING);
         let index = Index::create_in_ram(schema.build());
         let n: u32 = 3 * UNION_WINDOW + 777;
+        let term = |i: u32| -> &'static str {
+            if (2 * UNION_WINDOW..2 * UNION_WINDOW + 2 * 128).contains(&i) && i % 2 == 1 {
+                "e"
+            } else if i % 7 == 0 {
+                "a"
+            } else if i % 13 == 0 || (i > UNION_WINDOW && i < UNION_WINDOW + 50) {
+                "b"
+            } else if i == n - 1 {
+                "c"
+            } else if i % 2003 == 5 {
+                "d"
+            } else {
+                "z"
+            }
+        };
         {
             let mut w: IndexWriter = index.writer_for_tests()?;
             for i in 0..n {
-                let t = if i % 7 == 0 {
-                    "a"
-                } else if i % 13 == 0 || (i > UNION_WINDOW && i < UNION_WINDOW + 50) {
-                    "b"
-                } else if i == n - 1 {
-                    "c"
-                } else {
-                    "z"
-                };
-                w.add_document(doc!(f => t))?;
+                w.add_document(doc!(f => term(i)))?;
             }
             w.commit()?;
         }
@@ -1824,28 +1933,20 @@ mod windowed_union_tests {
         let searcher = reader.searcher();
         let seg = searcher.segment_reader(0);
         let inv = seg.inverted_index(f)?;
-        let open = || -> Vec<BlockSegmentPostings> {
-            ["a", "b", "c"]
-                .iter()
-                .map(|t| {
-                    let info = inv
-                        .get_term_info(&Term::from_field_text(f, t))
-                        .unwrap()
-                        .unwrap();
-                    inv.read_block_postings_from_terminfo(&info, IndexRecordOption::Basic)
-                        .unwrap()
-                })
-                .collect()
-        };
-        let want: Vec<DocId> = (0..n)
-            .filter(|&i| {
-                i % 7 == 0
-                    || i % 13 == 0
-                    || (i > UNION_WINDOW && i < UNION_WINDOW + 50)
-                    || i == n - 1
+        let infos: Vec<TermInfo> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|t| {
+                inv.get_term_info(&Term::from_field_text(f, t))
+                    .unwrap()
+                    .unwrap()
             })
             .collect();
-        let mut u = WindowedTermUnion::new(open(), seg.max_doc());
+        let short = |t: usize| (infos[t].doc_freq as usize) < COMPRESSION_BLOCK_SIZE;
+        assert!(!short(0) && !short(1) && short(2) && short(3) && !short(4));
+        assert_eq!(infos[4].doc_freq as usize, COMPRESSION_BLOCK_SIZE);
+        let open = || WindowedTermUnion::open(&inv, &infos, seg.max_doc()).unwrap();
+        let want: Vec<DocId> = (0..n).filter(|&i| term(i) != "z").collect();
+        let mut u = open();
         let mut got = Vec::new();
         while u.doc() != TERMINATED {
             got.push(u.doc());
@@ -1857,14 +1958,16 @@ mod windowed_union_tests {
             5,
             6,
             100,
+            2008,
             UNION_WINDOW - 1,
             UNION_WINDOW + 3,
             2 * UNION_WINDOW + 1,
+            2 * UNION_WINDOW + 300,
             n - 2,
             n - 1,
             n,
         ] {
-            let mut u = WindowedTermUnion::new(open(), seg.max_doc());
+            let mut u = open();
             u.seek(target / 2);
             let first = want
                 .iter()
@@ -1880,6 +1983,16 @@ mod windowed_union_tests {
             let want_rest: Vec<DocId> = want.iter().copied().filter(|&d| d > first).collect();
             assert_eq!(rest, want_rest, "after seek {target}");
         }
+        // only short lists (no list kept open)
+        let only_short = [infos[2].clone(), infos[3].clone()];
+        let mut u = WindowedTermUnion::open(&inv, &only_short, seg.max_doc())?;
+        let mut got = Vec::new();
+        while u.doc() != TERMINATED {
+            got.push(u.doc());
+            u.advance();
+        }
+        let want: Vec<DocId> = (0..n).filter(|&i| matches!(term(i), "c" | "d")).collect();
+        assert_eq!(got, want);
         Ok(())
     }
 }
