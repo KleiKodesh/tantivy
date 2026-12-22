@@ -290,7 +290,7 @@ where
                 truncated = true;
                 // the cut is decided by doc counts: a group of several terms counts each doc once
                 if settle {
-                    settle_cut(indexes, &mut groups, room, !self.pinned_terms.is_empty())?;
+                    settle_cut(indexes, &mut groups, room, self.pinned_terms.len())?;
                 }
                 groups.sort_unstable_by(|a, b| {
                     b.doc_freq
@@ -351,12 +351,7 @@ where
                 .iter_mut()
                 .map(|s| std::mem::replace(&mut s.2, StrippedGroup::new(Vec::new())))
                 .collect();
-            settle_cut(
-                indexes,
-                &mut tied,
-                cap - first,
-                !self.pinned_terms.is_empty(),
-            )?;
+            settle_cut(indexes, &mut tied, cap - first, self.pinned_terms.len())?;
             for (slot, group) in slots[first..end].iter_mut().zip(tied) {
                 slot.2 = group;
             }
@@ -611,6 +606,8 @@ struct StrippedGroup {
     /// Each term's document count (summed over the segments), in `terms`'
     /// order: the largest is a lower bound of the group's docs.
     term_doc_freqs: Vec<u64>,
+    /// `doc_freq` counts each doc once (read by [`settle_cut`]).
+    exact: bool,
 }
 
 impl StrippedGroup {
@@ -620,6 +617,7 @@ impl StrippedGroup {
             doc_freq: 0,
             terms: Vec::new(),
             term_doc_freqs: Vec::new(),
+            exact: false,
         }
     }
 
@@ -636,8 +634,12 @@ impl StrippedGroup {
         }
     }
 
-    /// The fewest docs the group can hold: its largest term's.
+    /// The fewest docs the group can hold: its largest term's (its count
+    /// once exact).
     fn min_docs(&self) -> u64 {
+        if self.exact {
+            return self.doc_freq;
+        }
         self.term_doc_freqs.iter().copied().max().unwrap_or(0)
     }
 }
@@ -648,30 +650,29 @@ impl StrippedGroup {
 /// A group of one term is exact already. A group whose most docs are fewer
 /// than the `room`-th largest fewest-docs is out whatever its exact count; one
 /// whose fewest docs are more than the `room + 1`-th largest most-docs is in.
-/// Either way it sorts on the same side of the cut with its summed count, so
-/// only the groups in between are read. `all`: make every group of several
-/// terms exact (the order inside the kept groups matters to the caller).
+/// Any count between the exact one and the sum sorts such a group on the same
+/// side of the cut, so only the groups in between are read. `pins`: the cut
+/// is also settled for each room down to `room - pins` (each pinned term
+/// missing from the kept groups takes the worst kept group's slot).
 fn settle_cut(
     indexes: &[&InvertedIndexReader],
     groups: &mut [StrippedGroup],
     room: usize,
-    all: bool,
+    pins: usize,
 ) -> io::Result<()> {
-    if groups.len() <= room {
-        return Ok(());
-    }
-    let (out_below, in_above) = if all || room == 0 {
-        (0, u64::MAX)
-    } else {
+    for room in room.saturating_sub(pins).max(1)..=room {
+        if groups.len() <= room {
+            continue;
+        }
         let mut lows: Vec<u64> = groups.iter().map(StrippedGroup::min_docs).collect();
         let mut highs: Vec<u64> = groups.iter().map(|g| g.doc_freq).collect();
-        let (_, low, _) = lows.select_nth_unstable_by(room - 1, |a, b| b.cmp(a));
-        let (_, high, _) = highs.select_nth_unstable_by(room, |a, b| b.cmp(a));
-        (*low, *high)
-    };
-    for group in groups.iter_mut().filter(|g| g.terms.len() > 1) {
-        if group.doc_freq >= out_below && group.min_docs() <= in_above {
-            group.doc_freq = union_doc_freq(indexes, &group.terms)?;
+        let (_, &mut out_below, _) = lows.select_nth_unstable_by(room - 1, |a, b| b.cmp(a));
+        let (_, &mut in_above, _) = highs.select_nth_unstable_by(room, |a, b| b.cmp(a));
+        for group in groups.iter_mut().filter(|g| g.terms.len() > 1 && !g.exact) {
+            if group.doc_freq >= out_below && group.min_docs() <= in_above {
+                group.doc_freq = union_doc_freq(indexes, &group.terms)?;
+                group.exact = true;
+            }
         }
     }
     Ok(())
@@ -1048,17 +1049,35 @@ mod tests {
             kept.sort();
             kept
         };
+        let mut exact = groups()?;
+        for g in exact.iter_mut() {
+            g.doc_freq = super::union_doc_freq(&[&inverted], &g.terms)?;
+        }
+        let exact_kept = |room: usize| {
+            let mut g = groups().unwrap();
+            for (g, e) in g.iter_mut().zip(&exact) {
+                g.doc_freq = e.doc_freq;
+            }
+            kept(g, room)
+        };
         let mut read_fewer = false;
         for room in 1..40 {
-            let mut exact = groups()?;
-            super::settle_cut(&[&inverted], &mut exact, room, true)?;
-            let mut settled = groups()?;
-            super::settle_cut(&[&inverted], &mut settled, room, false)?;
-            read_fewer |= settled
-                .iter()
-                .zip(&exact)
-                .any(|(s, e)| s.doc_freq != e.doc_freq);
-            assert_eq!(kept(settled, room), kept(exact, room), "room {room}");
+            for pins in [0, 2] {
+                let mut settled = groups()?;
+                super::settle_cut(&[&inverted], &mut settled, room, pins)?;
+                read_fewer |= settled
+                    .iter()
+                    .zip(&exact)
+                    .any(|(s, e)| s.doc_freq != e.doc_freq);
+                // every cut a pin may move the kept groups to is settled
+                for r in room.saturating_sub(pins).max(1)..=room {
+                    let mut g = groups()?;
+                    for (g, s) in g.iter_mut().zip(&settled) {
+                        g.doc_freq = s.doc_freq;
+                    }
+                    assert_eq!(kept(g, r), exact_kept(r), "room {room} pins {pins} cut {r}");
+                }
+            }
         }
         assert!(read_fewer, "the bounds settled no group without reading it");
         Ok(())
