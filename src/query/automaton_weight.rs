@@ -100,6 +100,64 @@ impl fmt::Debug for MatchedTermsSink {
 /// edit distance of a fuzzy match). See [`AutomatonWeight::set_max_expansions`].
 pub type ExpansionRank = Arc<dyn Fn(&[u8]) -> u32 + Send + Sync>;
 
+/// The documents a capped expansion counts terms in (see
+/// [`AutomatonWeight::set_term_scope`]): for a segment, its doc ranges
+/// (inclusive, sorted, not overlapping), or None for the whole segment.
+#[derive(Clone)]
+pub struct TermScope(
+    #[allow(clippy::type_complexity)]
+    pub Arc<dyn Fn(&SegmentReader) -> crate::Result<Option<Vec<(DocId, DocId)>>> + Send + Sync>,
+);
+
+impl fmt::Debug for TermScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TermScope")
+    }
+}
+
+/// True when the postings of `info` (a term of `inverted`) hold a document
+/// inside one of `ranges` (inclusive, sorted): the first doc at or after each
+/// range's start is read by seeking.
+pub fn term_in_doc_ranges(
+    inverted: &InvertedIndexReader,
+    info: &TermInfo,
+    ranges: &[(DocId, DocId)],
+) -> io::Result<bool> {
+    if ranges.is_empty() {
+        return Ok(false);
+    }
+    let mut postings = inverted.read_postings_from_terminfo(info, IndexRecordOption::Basic)?;
+    for &(lo, hi) in ranges {
+        let mut doc = postings.doc();
+        if doc < lo {
+            doc = postings.seek(lo);
+        }
+        if doc == TERMINATED {
+            return Ok(false);
+        }
+        if doc <= hi {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Per walked dictionary: the doc ranges its terms must reach (None: any doc).
+type Scopes = Vec<Option<Vec<(DocId, DocId)>>>;
+
+/// Whether a term read from dictionary `at` reaches its scope.
+fn in_scope(
+    scopes: Option<&Scopes>,
+    indexes: &[&InvertedIndexReader],
+    at: u32,
+    info: &TermInfo,
+) -> io::Result<bool> {
+    match scopes.and_then(|s| s.get(at as usize)).and_then(Option::as_ref) {
+        Some(ranges) => term_in_doc_ranges(indexes[at as usize], info, ranges),
+        None => Ok(true),
+    }
+}
+
 /// A weight struct for Fuzzy Term and Regex Queries
 pub struct AutomatonWeight<A> {
     field: Field,
@@ -122,6 +180,9 @@ pub struct AutomatonWeight<A> {
     pinned_terms: Vec<Vec<u8>>,
     // When set, the cap is one cap over all these segments.
     cap_segments: Option<Vec<SegmentReader>>,
+    // When set, a capped expansion keeps (and counts toward the cap) only
+    // the terms with a document in the scope.
+    term_scope: Option<TermScope>,
     // The expansion over `cap_segments`, computed by the first scorer.
     global_terms: OnceLock<Result<GlobalTerms, String>>,
 }
@@ -154,6 +215,7 @@ where
             zero_width: ZeroWidthChars::NONE,
             pinned_terms: Vec::new(),
             cap_segments: None,
+            term_scope: None,
             global_terms: OnceLock::new(),
         }
     }
@@ -174,6 +236,7 @@ where
             zero_width: ZeroWidthChars::NONE,
             pinned_terms: Vec::new(),
             cap_segments: None,
+            term_scope: None,
             global_terms: OnceLock::new(),
         }
     }
@@ -239,6 +302,17 @@ where
         self.pinned_terms = terms;
     }
 
+    /// Under a cap ([`set_max_expansions`](Self::set_max_expansions)): only
+    /// the matching terms with a document inside `scope` (e.g. the books a
+    /// search is filtered to) are kept and counted toward the cap, so the cap
+    /// and the truncation flag are those of the scope; the others are left
+    /// out (they could give no hit there). Pinned terms too. Each term's
+    /// postings are read to the scope's first ranges (a seek per range): for
+    /// a narrow scope. Without a cap it does nothing.
+    pub fn set_term_scope(&mut self, scope: TermScope) {
+        self.term_scope = Some(scope);
+    }
+
     /// The primary key the cap sorts by (e.g. a fuzzy match's edit distance).
     pub fn set_expansion_rank(&mut self, rank: ExpansionRank) {
         self.expansion_rank = Some(rank);
@@ -267,6 +341,7 @@ where
         indexes: &[&InvertedIndexReader],
         cap: usize,
         check_more: bool,
+        scopes: Option<&Scopes>,
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
         let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let automaton: &A = &self.automaton;
@@ -288,7 +363,11 @@ where
             for (at, (slot, walk)) in pending.iter_mut().zip(walks.iter_mut()).enumerate() {
                 if slot.as_ref().is_some_and(|(len, _)| *len == length) {
                     let (_, terms) = slot.take().expect("checked above");
-                    level.extend(terms.into_iter().map(|(key, info)| (key, info, at as u32)));
+                    for (key, info) in terms {
+                        if in_scope(scopes, indexes, at as u32, &info)? {
+                            level.push((key, info, at as u32));
+                        }
+                    }
                     *slot = walk.next_level()?;
                 }
             }
@@ -308,9 +387,30 @@ where
             kept.extend(groups);
         }
         if !truncated && kept.len() >= cap && check_more {
-            truncated = pending.iter().any(Option::is_some);
-            for walk in walks.iter_mut() {
-                truncated = truncated || walk.has_more()?;
+            if scopes.is_some() {
+                // one more matching term inside the scope (the levels left, in turn)
+                'more: loop {
+                    let Some(length) = pending.iter().flatten().map(|(len, _)| *len).min() else {
+                        break;
+                    };
+                    for (at, (slot, walk)) in pending.iter_mut().zip(walks.iter_mut()).enumerate() {
+                        if slot.as_ref().is_some_and(|(len, _)| *len == length) {
+                            let (_, terms) = slot.take().expect("checked above");
+                            for (_, info) in terms {
+                                if in_scope(scopes, indexes, at as u32, &info)? {
+                                    truncated = true;
+                                    break 'more;
+                                }
+                            }
+                            *slot = walk.next_level()?;
+                        }
+                    }
+                }
+            } else {
+                truncated = pending.iter().any(Option::is_some);
+                for walk in walks.iter_mut() {
+                    truncated = truncated || walk.has_more()?;
+                }
             }
         }
         Ok((kept, truncated))
@@ -325,11 +425,12 @@ where
         &self,
         indexes: &[&InvertedIndexReader],
         cap: usize,
+        scopes: Option<&Scopes>,
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
-        let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let mut by_form: FormSlots = std::collections::HashMap::new();
-        for (at, dict) in dicts.into_iter().enumerate() {
-            for part in self.full_walk_parts(dict, at as u32)? {
+        for (at, inverted) in indexes.iter().enumerate() {
+            let scope = scopes.and_then(|s| s.get(at)).and_then(Option::as_deref);
+            for part in self.full_walk_parts(inverted, at as u32, scope)? {
                 for (form, (rank, chars, group)) in part {
                     match by_form.entry(form) {
                         std::collections::hash_map::Entry::Vacant(slot) => {
@@ -381,18 +482,19 @@ where
         &self,
         indexes: &[&InvertedIndexReader],
         cap: usize,
+        scopes: Option<&Scopes>,
     ) -> io::Result<(Vec<KeptTerm>, bool)> {
         let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let dicts = dicts.as_slice();
         let (mut slots, mut truncated) = if self.uses_shortest_first_walk() {
             let check_more = self.matched_terms_sink.is_some() || dicts.len() > 1;
-            self.cap_shortest_first(indexes, cap, check_more)?
+            self.cap_shortest_first(indexes, cap, check_more, scopes)?
         } else {
             // A rank decides which terms a full cap leaves out: one full walk
             // (a shortest-first walk first, to spare the full one when the cap
             // does not overflow, walks every term too when it does not, and
             // twice the terms when it does)
-            self.cap_full_walk(indexes, cap)?
+            self.cap_full_walk(indexes, cap, scopes)?
         };
         // Pinned terms always keep a slot (taken from the worst kept slot).
         for pin in &self.pinned_terms {
@@ -401,8 +503,13 @@ where
                 continue;
             }
             let mut present = false;
-            for dict in dicts {
-                present = present || dict.get(pin)?.is_some();
+            for (at, dict) in dicts.iter().enumerate() {
+                if present {
+                    break;
+                }
+                if let Some(info) = dict.get(pin)? {
+                    present = in_scope(scopes, indexes, at as u32, &info)?;
+                }
             }
             if !present {
                 continue;
@@ -463,8 +570,9 @@ where
                     );
                 }
                 let refs: Vec<&InvertedIndexReader> = indexes.iter().map(|i| &**i).collect();
+                let scopes = self.scopes_of(segments).map_err(|err| err.to_string())?;
                 let (terms, truncated) = self
-                    .capped_terms(&refs, cap)
+                    .capped_terms(&refs, cap, scopes.as_ref())
                     .map_err(|err| err.to_string())?;
                 Ok(GlobalTerms { terms, truncated })
             })();
@@ -498,7 +606,10 @@ where
                     (&global.terms, global.truncated, at)
                 }
                 None => {
-                    local = self.capped_terms(&[inverted], cap)?;
+                    let scopes = self
+                        .scopes_of(std::slice::from_ref(reader))
+                        .map_err(io::Error::other)?;
+                    local = self.capped_terms(&[inverted], cap, scopes.as_ref())?;
                     (&local.0, local.1, Some(0))
                 }
             };
@@ -567,11 +678,30 @@ where
     /// The slots of one full walk of `term_dict`: one walk per key range
     /// (ranges of equal term counts, split at term ordinals) on the current
     /// rayon pool when the dictionary is large, else one walk.
-    fn full_walk_parts(&self, term_dict: &TermDictionary, at: u32) -> io::Result<Vec<FormSlots>> {
+    /// Each segment's scope (see [`set_term_scope`](Self::set_term_scope)),
+    /// None when no scope is set.
+    fn scopes_of(&self, segments: &[SegmentReader]) -> crate::Result<Option<Scopes>> {
+        let Some(scope) = &self.term_scope else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(segments.len());
+        for segment in segments {
+            out.push((scope.0)(segment)?);
+        }
+        Ok(Some(out))
+    }
+
+    fn full_walk_parts(
+        &self,
+        inverted: &InvertedIndexReader,
+        at: u32,
+        scope: Option<&[(DocId, DocId)]>,
+    ) -> io::Result<Vec<FormSlots>> {
+        let term_dict = inverted.terms();
         let parts = rayon::current_num_threads();
         let terms = term_dict.num_terms();
         if parts < 2 || terms < PARALLEL_WALK_MIN_TERMS || self.json_path_bytes.is_some() {
-            return Ok(vec![self.full_walk_range(term_dict, at, None, None)?]);
+            return Ok(vec![self.full_walk_range(inverted, at, None, None, scope)?]);
         }
         let mut bounds: Vec<Vec<u8>> = Vec::with_capacity(parts - 1);
         for part in 1..parts {
@@ -594,7 +724,7 @@ where
         use rayon::prelude::*;
         ranges
             .into_par_iter()
-            .map(|(ge, lt)| self.full_walk_range(term_dict, at, ge, lt))
+            .map(|(ge, lt)| self.full_walk_range(inverted, at, ge, lt, scope))
             .collect()
     }
 
@@ -602,11 +732,13 @@ where
     /// grouped by form: (best rank, length, group).
     fn full_walk_range(
         &self,
-        term_dict: &TermDictionary,
+        inverted: &InvertedIndexReader,
         at: u32,
         ge: Option<&[u8]>,
         lt: Option<&[u8]>,
+        scope: Option<&[(DocId, DocId)]>,
     ) -> io::Result<FormSlots> {
+        let term_dict = inverted.terms();
         let mut by_form: FormSlots = std::collections::HashMap::new();
         let mut stream = match (ge, lt) {
             (None, None) => self.automaton_stream_with_keys(term_dict)?,
@@ -623,6 +755,11 @@ where
             }
         };
         while stream.advance() {
+            if let Some(ranges) = scope {
+                if !term_in_doc_ranges(inverted, stream.value(), ranges)? {
+                    continue;
+                }
+            }
             let key = stream.key();
             let rank = self.expansion_rank.as_ref().map(|r| r(key)).unwrap_or(0);
             let chars = self.zero_width.term_len(key);
