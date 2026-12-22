@@ -128,9 +128,14 @@ pub struct AutomatonWeight<A> {
 
 /// The capped expansion over several segments.
 struct GlobalTerms {
-    terms: Vec<Vec<u8>>,
+    terms: Vec<KeptTerm>,
     truncated: bool,
 }
+
+/// A kept term and, when the walk read it, its term info in each
+/// dictionary holding it (`(index of the dictionary, info)`): the scorers
+/// look it up again only when the walk did not read it (a pinned term).
+type KeptTerm = (Vec<u8>, Option<Vec<(u32, TermInfo)>>);
 
 impl<A> AutomatonWeight<A>
 where
@@ -280,10 +285,10 @@ where
                 break;
             };
             let mut level = Vec::new();
-            for (slot, walk) in pending.iter_mut().zip(walks.iter_mut()) {
+            for (at, (slot, walk)) in pending.iter_mut().zip(walks.iter_mut()).enumerate() {
                 if slot.as_ref().is_some_and(|(len, _)| *len == length) {
                     let (_, terms) = slot.take().expect("checked above");
-                    level.extend(terms);
+                    level.extend(terms.into_iter().map(|(key, info)| (key, info, at as u32)));
                     *slot = walk.next_level()?;
                 }
             }
@@ -323,15 +328,18 @@ where
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
         let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let mut by_form: FormSlots = std::collections::HashMap::new();
-        for dict in dicts {
-            for part in self.full_walk_parts(dict)? {
+        for (at, dict) in dicts.into_iter().enumerate() {
+            for part in self.full_walk_parts(dict, at as u32)? {
                 for (form, (rank, chars, group)) in part {
-                    let slot = by_form.entry(form).or_insert_with_key(|form| {
-                        (u32::MAX, chars, StrippedGroup::new(form.clone()))
-                    });
-                    slot.0 = slot.0.min(rank);
-                    for (term, doc_freq) in group.terms.iter().zip(&group.term_doc_freqs) {
-                        slot.2.add(term, *doc_freq);
+                    match by_form.entry(form) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert((rank, chars, group));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            let slot = slot.get_mut();
+                            slot.0 = slot.0.min(rank);
+                            slot.2.merge(group);
+                        }
                     }
                 }
             }
@@ -373,7 +381,7 @@ where
         &self,
         indexes: &[&InvertedIndexReader],
         cap: usize,
-    ) -> io::Result<(Vec<Vec<u8>>, bool)> {
+    ) -> io::Result<(Vec<KeptTerm>, bool)> {
         let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let dicts = dicts.as_slice();
         let (mut slots, mut truncated) = if self.uses_shortest_first_walk() {
@@ -407,10 +415,18 @@ where
                 truncated = true;
             }
             let mut group = StrippedGroup::new(form.into_owned());
-            group.add(pin, 0);
+            let at = group.add(pin, 0);
+            // not read by the walk: the scorers look it up
+            group.infos[at] = None;
             slots.insert(0, group);
         }
-        Ok((slots.into_iter().flat_map(|s| s.terms).collect(), truncated))
+        Ok((
+            slots
+                .into_iter()
+                .flat_map(|s| s.terms.into_iter().zip(s.infos))
+                .collect(),
+            truncated,
+        ))
     }
 
     /// Whether the automaton matches `term`.
@@ -461,20 +477,29 @@ where
             .map_err(|err| io::Error::other(err.clone()))
     }
 
-    /// Every term the automaton matches in `term_dict`, capped and reported
-    /// to the sink as configured.
-    fn matched_terms(&self, inverted: &InvertedIndexReader) -> io::Result<Vec<TermInfo>> {
+    /// Every term the automaton matches in `reader`'s dictionary
+    /// (`inverted`), capped and reported to the sink as configured.
+    fn matched_terms(
+        &self,
+        reader: &SegmentReader,
+        inverted: &InvertedIndexReader,
+    ) -> io::Result<Vec<TermInfo>> {
         let term_dict = inverted.terms();
         if let Some(cap) = self.max_expansions {
             let local;
-            let (kept, truncated): (&[Vec<u8>], bool) = match &self.cap_segments {
+            // this dictionary's place among the walked ones (None: not walked)
+            let (kept, truncated, at): (&[KeptTerm], bool, Option<u32>) = match &self.cap_segments {
                 Some(segments) => {
                     let global = self.global_terms(segments, cap)?;
-                    (&global.terms, global.truncated)
+                    let at = segments
+                        .iter()
+                        .position(|s| s.segment_id() == reader.segment_id())
+                        .map(|at| at as u32);
+                    (&global.terms, global.truncated, at)
                 }
                 None => {
                     local = self.capped_terms(&[inverted], cap)?;
-                    (&local.0, local.1)
+                    (&local.0, local.1, Some(0))
                 }
             };
             if truncated {
@@ -484,8 +509,16 @@ where
             }
             let mut infos = Vec::with_capacity(kept.len());
             let mut sink = self.matched_terms_sink.as_ref().map(|s| s.lock());
-            for key in kept {
-                if let Some(info) = term_dict.get(key)? {
+            for (key, walked) in kept {
+                // the walk's own info when it read this dictionary, else a lookup
+                let info = match (walked, at) {
+                    (Some(walked), Some(at)) => walked
+                        .iter()
+                        .find(|(index, _)| *index == at)
+                        .map(|(_, info)| info.clone()),
+                    _ => term_dict.get(key)?,
+                };
+                if let Some(info) = info {
                     infos.push(info);
                     if let Some(sink) = sink.as_mut() {
                         sink.insert(key.clone());
@@ -534,11 +567,11 @@ where
     /// The slots of one full walk of `term_dict`: one walk per key range
     /// (ranges of equal term counts, split at term ordinals) on the current
     /// rayon pool when the dictionary is large, else one walk.
-    fn full_walk_parts(&self, term_dict: &TermDictionary) -> io::Result<Vec<FormSlots>> {
+    fn full_walk_parts(&self, term_dict: &TermDictionary, at: u32) -> io::Result<Vec<FormSlots>> {
         let parts = rayon::current_num_threads();
         let terms = term_dict.num_terms();
         if parts < 2 || terms < PARALLEL_WALK_MIN_TERMS || self.json_path_bytes.is_some() {
-            return Ok(vec![self.full_walk_range(term_dict, None, None)?]);
+            return Ok(vec![self.full_walk_range(term_dict, at, None, None)?]);
         }
         let mut bounds: Vec<Vec<u8>> = Vec::with_capacity(parts - 1);
         for part in 1..parts {
@@ -561,15 +594,16 @@ where
         use rayon::prelude::*;
         ranges
             .into_par_iter()
-            .map(|(ge, lt)| self.full_walk_range(term_dict, ge, lt))
+            .map(|(ge, lt)| self.full_walk_range(term_dict, at, ge, lt))
             .collect()
     }
 
-    /// The matching terms of `term_dict` in `ge..lt` grouped by form: (best
-    /// rank, length, group).
+    /// The matching terms of `term_dict` (dictionary `at`) in `ge..lt`
+    /// grouped by form: (best rank, length, group).
     fn full_walk_range(
         &self,
         term_dict: &TermDictionary,
+        at: u32,
         ge: Option<&[u8]>,
         lt: Option<&[u8]>,
     ) -> io::Result<FormSlots> {
@@ -597,7 +631,7 @@ where
                 .entry(form)
                 .or_insert_with_key(|form| (u32::MAX, chars, StrippedGroup::new(form.clone())));
             slot.0 = slot.0.min(rank);
-            slot.2.add(key, u64::from(stream.value().doc_freq));
+            slot.2.add_read(key, at, stream.value());
         }
         Ok(by_form)
     }
@@ -627,7 +661,7 @@ where
     /// (kept) matched terms are also copied into it.
     pub fn get_match_term_infos(&self, reader: &SegmentReader) -> crate::Result<Vec<TermInfo>> {
         let inverted_index = reader.inverted_index(self.field)?;
-        Ok(self.matched_terms(&inverted_index)?)
+        Ok(self.matched_terms(reader, &inverted_index)?)
     }
 
     /// The field this weight searches.
@@ -645,7 +679,7 @@ where
         let max_doc = reader.max_doc();
         let inverted_index = reader.inverted_index(self.field)?;
         let mut postings = Vec::new();
-        for term_info in self.matched_terms(&inverted_index)? {
+        for term_info in self.matched_terms(reader, &inverted_index)? {
             postings.push(
                 inverted_index
                     .read_block_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?,
@@ -686,6 +720,9 @@ struct StrippedGroup {
     /// Each term's document count (summed over the segments), in `terms`'
     /// order: the largest is a lower bound of the group's docs.
     term_doc_freqs: Vec<u64>,
+    /// Each term's infos as the walk read them, per dictionary (`terms`'
+    /// order; None: a term the walk did not read, a pin).
+    infos: Vec<Option<Vec<(u32, TermInfo)>>>,
     /// `doc_freq` counts each doc once (read by [`settle_cut`]).
     exact: bool,
 }
@@ -697,19 +734,51 @@ impl StrippedGroup {
             doc_freq: 0,
             terms: Vec::new(),
             term_doc_freqs: Vec::new(),
+            infos: Vec::new(),
             exact: false,
         }
     }
 
+    /// Adds `term` as dictionary `at` holds it (`info`, read by the walk).
+    fn add_read(&mut self, term: &[u8], at: u32, info: &TermInfo) {
+        let found = self.add(term, u64::from(info.doc_freq));
+        if let Some(infos) = &mut self.infos[found] {
+            infos.push((at, info.clone()));
+        }
+    }
+
+    /// Adds every term of `other` (the same form, other dictionaries or
+    /// key ranges).
+    fn merge(&mut self, other: StrippedGroup) {
+        for ((term, doc_freq), infos) in other
+            .terms
+            .iter()
+            .zip(other.term_doc_freqs)
+            .zip(other.infos)
+        {
+            let found = self.add(term, doc_freq);
+            match (&mut self.infos[found], infos) {
+                (Some(mine), Some(theirs)) => mine.extend(theirs),
+                (mine, _) => *mine = None,
+            }
+        }
+    }
+
     /// Adds `doc_freq` documents of `term` (a term seen again, from another
-    /// segment, adds to its own count).
-    fn add(&mut self, term: &[u8], doc_freq: u64) {
+    /// segment, adds to its own count); returns the term's place. A term
+    /// added this way alone has no walked infos (a pin).
+    fn add(&mut self, term: &[u8], doc_freq: u64) -> usize {
         self.doc_freq += doc_freq;
         match self.terms.iter().position(|t| t.as_slice() == term) {
-            Some(at) => self.term_doc_freqs[at] += doc_freq,
+            Some(at) => {
+                self.term_doc_freqs[at] += doc_freq;
+                at
+            }
             None => {
                 self.terms.push(term.to_vec());
                 self.term_doc_freqs.push(doc_freq);
+                self.infos.push(Some(Vec::new()));
+                self.terms.len() - 1
             }
         }
     }
@@ -750,7 +819,7 @@ fn settle_cut(
         let (_, &mut in_above, _) = highs.select_nth_unstable_by(room, |a, b| b.cmp(a));
         for group in groups.iter_mut().filter(|g| g.terms.len() > 1 && !g.exact) {
             if group.doc_freq >= out_below && group.min_docs() <= in_above {
-                group.doc_freq = union_doc_freq(indexes, &group.terms)?;
+                group.doc_freq = union_doc_freq(indexes, &group.terms, &group.infos)?;
                 group.exact = true;
             }
         }
@@ -760,13 +829,26 @@ fn settle_cut(
 
 /// The docs holding any of `terms` (one zero-width-stripped form), each
 /// counted once, summed over `indexes` (segments hold disjoint docs).
-fn union_doc_freq(indexes: &[&InvertedIndexReader], terms: &[Vec<u8>]) -> io::Result<u64> {
+/// `infos`: each term's infos as the walk read them (aligned with `terms`;
+/// None: looked up).
+fn union_doc_freq(
+    indexes: &[&InvertedIndexReader],
+    terms: &[Vec<u8>],
+    infos: &[Option<Vec<(u32, TermInfo)>>],
+) -> io::Result<u64> {
     let mut total = 0u64;
     let (mut docs, mut term_docs, mut merged) = (Vec::new(), Vec::new(), Vec::new());
-    for inverted in indexes {
+    for (at, inverted) in indexes.iter().enumerate() {
         docs.clear();
-        for term in terms {
-            let Some(info) = inverted.terms().get(term)? else {
+        for (term, walked) in terms.iter().zip(infos) {
+            let info = match walked {
+                Some(walked) => walked
+                    .iter()
+                    .find(|(index, _)| *index as usize == at)
+                    .map(|(_, info)| info.clone()),
+                None => inverted.terms().get(term)?,
+            };
+            let Some(info) = info else {
                 continue;
             };
             let mut postings =
@@ -818,19 +900,19 @@ fn merge_sorted_dedup(a: &[crate::DocId], b: &[crate::DocId], out: &mut Vec<crat
 /// Groups a level's terms by their zero-width-stripped form, keeping the
 /// level's byte order of first appearance.
 fn group_by_stripped(
-    level: Vec<(Vec<u8>, TermInfo)>,
+    level: Vec<(Vec<u8>, TermInfo, u32)>,
     zero_width: crate::termdict::ZeroWidthChars,
 ) -> Vec<StrippedGroup> {
     let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
     let mut groups: Vec<StrippedGroup> = Vec::new();
-    for (key, info) in level {
+    for (key, info, dict) in level {
         let stripped = zero_width.strip(&key).into_owned();
         let at = *index.entry(stripped.clone()).or_insert_with(|| {
             groups.push(StrippedGroup::new(stripped));
             groups.len() - 1
         });
         // The same term from several segments is one term.
-        groups[at].add(&key, u64::from(info.doc_freq));
+        groups[at].add_read(&key, dict, &info);
     }
     groups
 }
@@ -1115,7 +1197,7 @@ mod tests {
             let mut level = Vec::new();
             let mut stream = inverted.terms().stream()?;
             while stream.advance() {
-                level.push((stream.key().to_vec(), stream.value().clone()));
+                level.push((stream.key().to_vec(), stream.value().clone(), 0));
             }
             Ok(super::group_by_stripped(level, zero_width))
         };
@@ -1131,7 +1213,7 @@ mod tests {
         };
         let mut exact = groups()?;
         for g in exact.iter_mut() {
-            g.doc_freq = super::union_doc_freq(&[&inverted], &g.terms)?;
+            g.doc_freq = super::union_doc_freq(&[&inverted], &g.terms, &g.infos)?;
         }
         let exact_kept = |room: usize| {
             let mut g = groups().unwrap();
