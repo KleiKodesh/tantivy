@@ -1780,6 +1780,16 @@ impl WindowedTermUnion {
 
     /// Reads every list up to the window's end into `words`.
     fn fill(&mut self) {
+        let t_fill = std::time::Instant::now();
+        let start_prof = self.start;
+        self.fill_inner();
+        if prof_on() && start_prof < 4 * UNION_WINDOW {
+            let n: u32 = self.words.iter().map(|w| w.count_ones()).sum();
+            eprintln!("  [timing] tv PROF fill window {start_prof}: {n} docs, {} long lists, {:.3} ms", self.postings.len(), t_fill.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    fn fill_inner(&mut self) {
         // the short lists' bits of the window, then the longer lists' docs
         let from = (self.start / 64) as usize;
         let short = self.short.get(from..).unwrap_or_default();
