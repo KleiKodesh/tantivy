@@ -158,6 +158,11 @@ fn in_scope(
     }
 }
 
+fn prof_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SEFORIM_ENGINE_TIMING").is_some())
+}
+
 /// A weight struct for Fuzzy Term and Regex Queries
 pub struct AutomatonWeight<A> {
     field: Field,
@@ -428,9 +433,16 @@ where
         scopes: Option<&Scopes>,
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
         let mut by_form: FormSlots = std::collections::HashMap::new();
+        let t_prof = std::time::Instant::now();
         for (at, inverted) in indexes.iter().enumerate() {
             let scope = scopes.and_then(|s| s.get(at)).and_then(Option::as_deref);
-            for part in self.full_walk_parts(inverted, at as u32, scope)? {
+            let parts = self.full_walk_parts(inverted, at as u32, scope)?;
+            if prof_on() {
+                let n: usize = parts.iter().map(|p| p.len()).sum();
+                let terms: usize = parts.iter().flat_map(|p| p.values()).map(|v| v.2.terms.len()).sum();
+                eprintln!("  [timing] tv walk parts {}: {:.1} ms, {} forms, {} terms", parts.len(), t_prof.elapsed().as_secs_f64() * 1000.0, n, terms);
+            }
+            for part in parts {
                 for (form, (rank, chars, group)) in part {
                     match by_form.entry(form) {
                         std::collections::hash_map::Entry::Vacant(slot) => {
@@ -444,6 +456,9 @@ where
                     }
                 }
             }
+        }
+        if prof_on() {
+            eprintln!("  [timing] tv walk merged: {:.1} ms, {} forms", t_prof.elapsed().as_secs_f64() * 1000.0, by_form.len());
         }
         let mut slots: Vec<(u32, usize, StrippedGroup)> = by_form.into_values().collect();
         if slots.len() > cap && cap > 0 {
@@ -472,7 +487,17 @@ where
         });
         let truncated = slots.len() > cap;
         slots.truncate(cap);
-        Ok((slots.into_iter().map(|s| s.2).collect(), truncated))
+        if prof_on() {
+            let terms: usize = slots.iter().map(|s| s.2.terms.len()).sum();
+            let exact = slots.iter().filter(|s| s.2.exact).count();
+            eprintln!("  [timing] tv cut+sort: {:.1} ms, kept {} forms {} terms, {} exact", t_prof.elapsed().as_secs_f64() * 1000.0, slots.len(), terms, exact);
+        }
+        let t_drop = std::time::Instant::now();
+        let out = slots.into_iter().map(|s| s.2).collect();
+        if prof_on() {
+            eprintln!("  [timing] tv slots out: {:.1} ms", t_drop.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok((out, truncated))
     }
 
     /// The kept terms of a capped expansion over `dicts` (several = one cap
@@ -576,6 +601,9 @@ where
                     .map_err(|err| err.to_string())?;
                 Ok(GlobalTerms { terms, truncated })
             })();
+            if prof_on() {
+                eprintln!("  [timing] tv global terms computed");
+            }
             let _ = self.global_terms.set(computed);
         }
         self.global_terms
@@ -754,7 +782,19 @@ where
                 builder.into_stream()?
             }
         };
-        while stream.advance() {
+        let t_all = std::time::Instant::now();
+        let mut in_advance = std::time::Duration::ZERO;
+        let mut n_terms = 0usize;
+        loop {
+            let t_adv = prof_on().then(std::time::Instant::now);
+            let more = stream.advance();
+            if let Some(t) = t_adv {
+                in_advance += t.elapsed();
+            }
+            if !more {
+                break;
+            }
+            n_terms += 1;
             if let Some(ranges) = scope {
                 if !term_in_doc_ranges(inverted, stream.value(), ranges)? {
                     continue;
@@ -769,6 +809,9 @@ where
                 .or_insert_with_key(|form| (u32::MAX, chars, StrippedGroup::new(form.clone())));
             slot.0 = slot.0.min(rank);
             slot.2.add_read(key, at, stream.value());
+        }
+        if prof_on() {
+            eprintln!("  [timing] tv walk range: {:.1} ms, advance {:.1} ms, {} terms, {} forms", t_all.elapsed().as_secs_f64() * 1000.0, in_advance.as_secs_f64() * 1000.0, n_terms, by_form.len());
         }
         Ok(by_form)
     }
@@ -816,13 +859,26 @@ where
         let max_doc = reader.max_doc();
         let inverted_index = reader.inverted_index(self.field)?;
         let mut postings = Vec::new();
-        for term_info in self.matched_terms(reader, &inverted_index)? {
+        let t_prof = std::time::Instant::now();
+        let infos = self.matched_terms(reader, &inverted_index)?;
+        if prof_on() {
+            eprintln!("  [timing] tv matched_terms: {:.1} ms, {} infos", t_prof.elapsed().as_secs_f64() * 1000.0, infos.len());
+        }
+        let t_prof = std::time::Instant::now();
+        for term_info in infos {
             postings.push(
                 inverted_index
                     .read_block_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?,
             );
         }
+        if prof_on() {
+            eprintln!("  [timing] tv postings open: {:.1} ms", t_prof.elapsed().as_secs_f64() * 1000.0);
+        }
+        let t_prof = std::time::Instant::now();
         let docs = WindowedTermUnion::new(postings, max_doc);
+        if prof_on() {
+            eprintln!("  [timing] tv union first window: {:.1} ms", t_prof.elapsed().as_secs_f64() * 1000.0);
+        }
         Ok(Box::new(ConstScorer::new(docs, boost)))
     }
 
