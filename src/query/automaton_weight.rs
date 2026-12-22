@@ -258,7 +258,6 @@ where
         indexes: &[&InvertedIndexReader],
         cap: usize,
         check_more: bool,
-        settle: bool,
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
         let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let automaton: &A = &self.automaton;
@@ -289,9 +288,7 @@ where
             if groups.len() > room {
                 truncated = true;
                 // the cut is decided by doc counts: a group of several terms counts each doc once
-                if settle {
-                    settle_cut(indexes, &mut groups, room, self.pinned_terms.len())?;
-                }
+                settle_cut(indexes, &mut groups, room, self.pinned_terms.len())?;
                 groups.sort_unstable_by(|a, b| {
                     b.doc_freq
                         .cmp(&a.doc_freq)
@@ -381,19 +378,12 @@ where
         let dicts = dicts.as_slice();
         let (mut slots, mut truncated) = if self.uses_shortest_first_walk() {
             let check_more = self.matched_terms_sink.is_some() || dicts.len() > 1;
-            self.cap_shortest_first(indexes, cap, check_more, true)?
-        } else if self.json_path_bytes.is_none() {
-            // A rank only decides which terms a full cap leaves out: walk
-            // shortest first, and only when the cap overflows walk it all and
-            // sort by rank.
-            // (a truncated walk is replaced by the full one: its cut is not settled)
-            let (slots, truncated) = self.cap_shortest_first(indexes, cap, true, false)?;
-            if truncated {
-                self.cap_full_walk(indexes, cap)?
-            } else {
-                (slots, truncated)
-            }
+            self.cap_shortest_first(indexes, cap, check_more)?
         } else {
+            // A rank decides which terms a full cap leaves out: one full walk
+            // (a shortest-first walk first, to spare the full one when the cap
+            // does not overflow, walks every term too when it does not, and
+            // twice the terms when it does)
             self.cap_full_walk(indexes, cap)?
         };
         // Pinned terms always keep a slot (taken from the worst kept slot).
