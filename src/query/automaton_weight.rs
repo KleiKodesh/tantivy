@@ -318,22 +318,18 @@ where
         cap: usize,
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
         let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
-        let mut by_form: std::collections::HashMap<Vec<u8>, (u32, usize, StrippedGroup)> =
-            std::collections::HashMap::new();
+        let mut by_form: FormSlots = std::collections::HashMap::new();
         for dict in dicts {
-            let mut stream = self.automaton_stream_with_keys(dict)?;
-            while stream.advance() {
-                let key = stream.key();
-                let rank = self.expansion_rank.as_ref().map(|r| r(key)).unwrap_or(0);
-                let chars = self.zero_width.term_len(key);
-                let form = self.zero_width.strip(key).into_owned();
-                let slot = by_form.entry(form.clone()).or_insert((
-                    u32::MAX,
-                    chars,
-                    StrippedGroup::new(form),
-                ));
-                slot.0 = slot.0.min(rank);
-                slot.2.add(key, u64::from(stream.value().doc_freq));
+            for part in self.full_walk_parts(dict)? {
+                for (form, (rank, chars, group)) in part {
+                    let slot = by_form.entry(form).or_insert_with_key(|form| {
+                        (u32::MAX, chars, StrippedGroup::new(form.clone()))
+                    });
+                    slot.0 = slot.0.min(rank);
+                    for (term, doc_freq) in group.terms.iter().zip(&group.term_doc_freqs) {
+                        slot.2.add(term, *doc_freq);
+                    }
+                }
             }
         }
         let mut slots: Vec<(u32, usize, StrippedGroup)> = by_form.into_values().collect();
@@ -522,6 +518,77 @@ where
 
     /// Like [`automaton_stream`](Self::automaton_stream), but keeps the term
     /// bytes so they can be reported through a [`MatchedTermsSink`].
+    /// The slots of one full walk of `term_dict`: one walk per key range
+    /// (ranges of equal term counts, split at term ordinals) on the current
+    /// rayon pool when the dictionary is large, else one walk.
+    fn full_walk_parts(&self, term_dict: &TermDictionary) -> io::Result<Vec<FormSlots>> {
+        let parts = rayon::current_num_threads();
+        let terms = term_dict.num_terms();
+        if parts < 2 || terms < PARALLEL_WALK_MIN_TERMS || self.json_path_bytes.is_some() {
+            return Ok(vec![self.full_walk_range(term_dict, None, None)?]);
+        }
+        let mut bounds: Vec<Vec<u8>> = Vec::with_capacity(parts - 1);
+        for part in 1..parts {
+            let mut key = Vec::new();
+            if term_dict.ord_to_term(
+                (terms * part / parts) as crate::termdict::TermOrdinal,
+                &mut key,
+            )? {
+                bounds.push(key);
+            }
+        }
+        bounds.dedup();
+        let mut ranges: Vec<(Option<&[u8]>, Option<&[u8]>)> = Vec::with_capacity(bounds.len() + 1);
+        let mut lower = None;
+        for bound in &bounds {
+            ranges.push((lower, Some(bound.as_slice())));
+            lower = Some(bound.as_slice());
+        }
+        ranges.push((lower, None));
+        use rayon::prelude::*;
+        ranges
+            .into_par_iter()
+            .map(|(ge, lt)| self.full_walk_range(term_dict, ge, lt))
+            .collect()
+    }
+
+    /// The matching terms of `term_dict` in `ge..lt` grouped by form: (best
+    /// rank, length, group).
+    fn full_walk_range(
+        &self,
+        term_dict: &TermDictionary,
+        ge: Option<&[u8]>,
+        lt: Option<&[u8]>,
+    ) -> io::Result<FormSlots> {
+        let mut by_form: FormSlots = std::collections::HashMap::new();
+        let mut stream = match (ge, lt) {
+            (None, None) => self.automaton_stream_with_keys(term_dict)?,
+            _ => {
+                let automaton: &A = &self.automaton;
+                let mut builder = term_dict.search(automaton);
+                if let Some(ge) = ge {
+                    builder = builder.ge(ge);
+                }
+                if let Some(lt) = lt {
+                    builder = builder.lt(lt);
+                }
+                builder.into_stream()?
+            }
+        };
+        while stream.advance() {
+            let key = stream.key();
+            let rank = self.expansion_rank.as_ref().map(|r| r(key)).unwrap_or(0);
+            let chars = self.zero_width.term_len(key);
+            let form = self.zero_width.strip(key).into_owned();
+            let slot = by_form
+                .entry(form)
+                .or_insert_with_key(|form| (u32::MAX, chars, StrippedGroup::new(form.clone())));
+            slot.0 = slot.0.min(rank);
+            slot.2.add(key, u64::from(stream.value().doc_freq));
+        }
+        Ok(by_form)
+    }
+
     fn automaton_stream_with_keys<'a>(
         &'a self,
         term_dict: &'a TermDictionary,
@@ -584,6 +651,14 @@ where
         }
     }
 }
+
+/// A full walk's slots by zero-width-stripped form: (best rank, length, group).
+type FormSlots = std::collections::HashMap<Vec<u8>, (u32, usize, StrippedGroup)>;
+
+/// A dictionary of fewer terms is walked in one piece (the split's own reads
+/// and threads would cost more than the walk saves).
+/// (The crate's tests split every dictionary, so the cap tests run on the split walk.)
+const PARALLEL_WALK_MIN_TERMS: usize = if cfg!(test) { 2 } else { 200_000 };
 
 /// The terms of one shortest-first level that share a zero-width-stripped
 /// form: one expansion slot under a cap.
