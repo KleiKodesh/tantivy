@@ -192,20 +192,24 @@ where
     /// Without a rank (and outside JSON paths) the cap is applied INSIDE the
     /// dictionary walk: the dictionary is walked shortest first, level by
     /// level, and the walk stops once the cap is reached, so the long tail of
-    /// a broad pattern is never visited. With a rank the dictionary is also
-    /// walked shortest first; only when the cap overflows is the whole
-    /// expansion walked and sorted by rank (the rank is not known before a
-    /// term is seen), so a rank costs nothing while every match fits.
+    /// a broad pattern is never visited. With a rank (or in a JSON path) the
+    /// whole expansion is walked once and sorted by rank (the rank is not
+    /// known before a term is seen); a dictionary of 200,000 terms or more is
+    /// walked in key ranges on the current rayon pool. Only the groups of
+    /// zero-width variants whose place decides the cut have their documents
+    /// read (to count each document once); the others are placed by bounds.
     ///
     /// The cap is per segment: an index with several segments may use up to
     /// `cap` terms in each, unless
     /// [`set_cap_across_segments`](Self::set_cap_across_segments) makes it
-    /// one cap over all segments.
+    /// one cap over all segments; that term set is computed once per weight
+    /// (the first scorer computes it, outside any lock; scorers built at the
+    /// same moment on other threads may compute it too, with the same result).
     ///
     /// When the cap leaves out a matching term, an attached
     /// [`MatchedTermsSink`] is marked truncated
-    /// ([`MatchedTermsSink::is_truncated`]). Nothing extra is walked unless
-    /// the cap is filled exactly at the end of a length level; then the walk
+    /// ([`MatchedTermsSink::is_truncated`]). Without a rank nothing extra is
+    /// walked unless the cap is filled exactly at the end of a length level; then the walk
     /// searches depth first for one more match (stopping at the first; when
     /// none exists it may visit the rest of the matching subtree).
     pub fn set_max_expansions(&mut self, cap: usize) {
@@ -426,22 +430,33 @@ where
     /// [`set_cap_across_segments`](Self::set_cap_across_segments), computed
     /// once.
     fn global_terms(&self, segments: &[SegmentReader], cap: usize) -> io::Result<&GlobalTerms> {
-        let computed = self.global_terms.get_or_init(|| {
-            let mut indexes = Vec::with_capacity(segments.len());
-            for reader in segments {
-                indexes.push(
-                    reader
-                        .inverted_index(self.field)
-                        .map_err(|err| err.to_string())?,
-                );
-            }
-            let refs: Vec<&InvertedIndexReader> = indexes.iter().map(|i| &**i).collect();
-            let (terms, truncated) = self
-                .capped_terms(&refs, cap)
-                .map_err(|err| err.to_string())?;
-            Ok(GlobalTerms { terms, truncated })
-        });
-        computed
+        // Computed outside the lock, then stored: the walk may run rayon work
+        // (`full_walk_parts`), and a thread blocked in a `OnceLock`
+        // initializer may run a stolen job that asks the same lock (a
+        // deadlock). Threads that find it empty at once each compute the
+        // same terms; the first stored is kept. A caller that fans scorers
+        // out builds one first so the walk runs once.
+        if self.global_terms.get().is_none() {
+            let computed = (|| -> Result<GlobalTerms, String> {
+                let mut indexes = Vec::with_capacity(segments.len());
+                for reader in segments {
+                    indexes.push(
+                        reader
+                            .inverted_index(self.field)
+                            .map_err(|err| err.to_string())?,
+                    );
+                }
+                let refs: Vec<&InvertedIndexReader> = indexes.iter().map(|i| &**i).collect();
+                let (terms, truncated) = self
+                    .capped_terms(&refs, cap)
+                    .map_err(|err| err.to_string())?;
+                Ok(GlobalTerms { terms, truncated })
+            })();
+            let _ = self.global_terms.set(computed);
+        }
+        self.global_terms
+            .get()
+            .expect("stored above")
             .as_ref()
             .map_err(|err| io::Error::other(err.clone()))
     }
@@ -516,8 +531,6 @@ where
         term_stream_builder.into_stream()
     }
 
-    /// Like [`automaton_stream`](Self::automaton_stream), but keeps the term
-    /// bytes so they can be reported through a [`MatchedTermsSink`].
     /// The slots of one full walk of `term_dict`: one walk per key range
     /// (ranges of equal term counts, split at term ordinals) on the current
     /// rayon pool when the dictionary is large, else one walk.
@@ -589,6 +602,8 @@ where
         Ok(by_form)
     }
 
+    /// Like [`automaton_stream`](Self::automaton_stream), but keeps the term
+    /// bytes so they can be reported through a [`MatchedTermsSink`].
     fn automaton_stream_with_keys<'a>(
         &'a self,
         term_dict: &'a TermDictionary,
