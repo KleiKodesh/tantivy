@@ -258,6 +258,7 @@ where
         indexes: &[&InvertedIndexReader],
         cap: usize,
         check_more: bool,
+        settle: bool,
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
         let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let automaton: &A = &self.automaton;
@@ -288,8 +289,8 @@ where
             if groups.len() > room {
                 truncated = true;
                 // the cut is decided by doc counts: a group of several terms counts each doc once
-                for group in groups.iter_mut().filter(|g| g.terms.len() > 1) {
-                    group.doc_freq = union_doc_freq(indexes, &group.terms)?;
+                if settle {
+                    settle_cut(indexes, &mut groups, room, !self.pinned_terms.is_empty())?;
                 }
                 groups.sort_unstable_by(|a, b| {
                     b.doc_freq
@@ -332,17 +333,10 @@ where
                 let slot = by_form.entry(form.clone()).or_insert((
                     u32::MAX,
                     chars,
-                    StrippedGroup {
-                        stripped: form,
-                        doc_freq: 0,
-                        terms: Vec::new(),
-                    },
+                    StrippedGroup::new(form),
                 ));
                 slot.0 = slot.0.min(rank);
-                slot.2.doc_freq += u64::from(stream.value().doc_freq);
-                if !slot.2.terms.iter().any(|t| t.as_slice() == key) {
-                    slot.2.terms.push(key.to_vec());
-                }
+                slot.2.add(key, u64::from(stream.value().doc_freq));
             }
         }
         let mut slots: Vec<(u32, usize, StrippedGroup)> = by_form.into_values().collect();
@@ -351,11 +345,20 @@ where
             // counts: there a slot of several terms counts each doc once.
             slots.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
             let cut = (slots[cap - 1].0, slots[cap - 1].1);
-            for slot in slots
+            let first = slots.partition_point(|s| (s.0, s.1) < cut);
+            let end = slots.partition_point(|s| (s.0, s.1) <= cut);
+            let mut tied: Vec<StrippedGroup> = slots[first..end]
                 .iter_mut()
-                .filter(|s| (s.0, s.1) == cut && s.2.terms.len() > 1)
-            {
-                slot.2.doc_freq = union_doc_freq(indexes, &slot.2.terms)?;
+                .map(|s| std::mem::replace(&mut s.2, StrippedGroup::new(Vec::new())))
+                .collect();
+            settle_cut(
+                indexes,
+                &mut tied,
+                cap - first,
+                !self.pinned_terms.is_empty(),
+            )?;
+            for (slot, group) in slots[first..end].iter_mut().zip(tied) {
+                slot.2 = group;
             }
         }
         slots.sort_unstable_by(|a, b| {
@@ -383,12 +386,13 @@ where
         let dicts = dicts.as_slice();
         let (mut slots, mut truncated) = if self.uses_shortest_first_walk() {
             let check_more = self.matched_terms_sink.is_some() || dicts.len() > 1;
-            self.cap_shortest_first(indexes, cap, check_more)?
+            self.cap_shortest_first(indexes, cap, check_more, true)?
         } else if self.json_path_bytes.is_none() {
             // A rank only decides which terms a full cap leaves out: walk
             // shortest first, and only when the cap overflows walk it all and
             // sort by rank.
-            let (slots, truncated) = self.cap_shortest_first(indexes, cap, true)?;
+            // (a truncated walk is replaced by the full one: its cut is not settled)
+            let (slots, truncated) = self.cap_shortest_first(indexes, cap, true, false)?;
             if truncated {
                 self.cap_full_walk(indexes, cap)?
             } else {
@@ -417,14 +421,9 @@ where
                 slots.truncate(cap - 1);
                 truncated = true;
             }
-            slots.insert(
-                0,
-                StrippedGroup {
-                    stripped: form.into_owned(),
-                    doc_freq: 0,
-                    terms: vec![pin.clone()],
-                },
-            );
+            let mut group = StrippedGroup::new(form.into_owned());
+            group.add(pin, 0);
+            slots.insert(0, group);
         }
         Ok((slots.into_iter().flat_map(|s| s.terms).collect(), truncated))
     }
@@ -605,36 +604,134 @@ where
 /// form: one expansion slot under a cap.
 struct StrippedGroup {
     stripped: Vec<u8>,
+    /// The summed document counts of the terms (an upper bound of the
+    /// group's docs) until [`settle_cut`] makes it exact where the cut needs it.
     doc_freq: u64,
     terms: Vec<Vec<u8>>,
+    /// Each term's document count (summed over the segments), in `terms`'
+    /// order: the largest is a lower bound of the group's docs.
+    term_doc_freqs: Vec<u64>,
+}
+
+impl StrippedGroup {
+    fn new(stripped: Vec<u8>) -> Self {
+        StrippedGroup {
+            stripped,
+            doc_freq: 0,
+            terms: Vec::new(),
+            term_doc_freqs: Vec::new(),
+        }
+    }
+
+    /// Adds `doc_freq` documents of `term` (a term seen again, from another
+    /// segment, adds to its own count).
+    fn add(&mut self, term: &[u8], doc_freq: u64) {
+        self.doc_freq += doc_freq;
+        match self.terms.iter().position(|t| t.as_slice() == term) {
+            Some(at) => self.term_doc_freqs[at] += doc_freq,
+            None => {
+                self.terms.push(term.to_vec());
+                self.term_doc_freqs.push(doc_freq);
+            }
+        }
+    }
+
+    /// The fewest docs the group can hold: its largest term's.
+    fn min_docs(&self) -> u64 {
+        self.term_doc_freqs.iter().copied().max().unwrap_or(0)
+    }
+}
+
+/// Makes the doc counts of `groups` exact (each doc counted once,
+/// [`union_doc_freq`]) where the cut of the `room` best groups (most docs,
+/// then bytes) depends on them, and leaves the others at their summed count.
+/// A group of one term is exact already. A group whose most docs are fewer
+/// than the `room`-th largest fewest-docs is out whatever its exact count; one
+/// whose fewest docs are more than the `room + 1`-th largest most-docs is in.
+/// Either way it sorts on the same side of the cut with its summed count, so
+/// only the groups in between are read. `all`: make every group of several
+/// terms exact (the order inside the kept groups matters to the caller).
+fn settle_cut(
+    indexes: &[&InvertedIndexReader],
+    groups: &mut [StrippedGroup],
+    room: usize,
+    all: bool,
+) -> io::Result<()> {
+    if groups.len() <= room {
+        return Ok(());
+    }
+    let (out_below, in_above) = if all || room == 0 {
+        (0, u64::MAX)
+    } else {
+        let mut lows: Vec<u64> = groups.iter().map(StrippedGroup::min_docs).collect();
+        let mut highs: Vec<u64> = groups.iter().map(|g| g.doc_freq).collect();
+        let (_, low, _) = lows.select_nth_unstable_by(room - 1, |a, b| b.cmp(a));
+        let (_, high, _) = highs.select_nth_unstable_by(room, |a, b| b.cmp(a));
+        (*low, *high)
+    };
+    for group in groups.iter_mut().filter(|g| g.terms.len() > 1) {
+        if group.doc_freq >= out_below && group.min_docs() <= in_above {
+            group.doc_freq = union_doc_freq(indexes, &group.terms)?;
+        }
+    }
+    Ok(())
 }
 
 /// The docs holding any of `terms` (one zero-width-stripped form), each
 /// counted once, summed over `indexes` (segments hold disjoint docs).
 fn union_doc_freq(indexes: &[&InvertedIndexReader], terms: &[Vec<u8>]) -> io::Result<u64> {
     let mut total = 0u64;
+    let (mut docs, mut term_docs, mut merged) = (Vec::new(), Vec::new(), Vec::new());
     for inverted in indexes {
-        let mut docs: Vec<crate::DocId> = Vec::new();
+        docs.clear();
         for term in terms {
             let Some(info) = inverted.terms().get(term)? else {
                 continue;
             };
             let mut postings =
                 inverted.read_block_postings_from_terminfo(&info, IndexRecordOption::Basic)?;
+            term_docs.clear();
             loop {
                 let block = postings.docs();
                 if block.is_empty() {
                     break;
                 }
-                docs.extend_from_slice(block);
+                term_docs.extend_from_slice(block);
                 postings.advance();
             }
+            // each term's docs come sorted: merged in, no sort
+            merge_sorted_dedup(&docs, &term_docs, &mut merged);
+            std::mem::swap(&mut docs, &mut merged);
         }
-        docs.sort_unstable();
-        docs.dedup();
         total += docs.len() as u64;
     }
     Ok(total)
+}
+
+/// `a` and `b` (each sorted, no repeats) into `out`, sorted, each doc once.
+fn merge_sorted_dedup(a: &[crate::DocId], b: &[crate::DocId], out: &mut Vec<crate::DocId>) {
+    out.clear();
+    out.reserve(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
 }
 
 /// Groups a level's terms by their zero-width-stripped form, keeping the
@@ -648,18 +745,11 @@ fn group_by_stripped(
     for (key, info) in level {
         let stripped = zero_width.strip(&key).into_owned();
         let at = *index.entry(stripped.clone()).or_insert_with(|| {
-            groups.push(StrippedGroup {
-                stripped,
-                doc_freq: 0,
-                terms: Vec::new(),
-            });
+            groups.push(StrippedGroup::new(stripped));
             groups.len() - 1
         });
-        groups[at].doc_freq += u64::from(info.doc_freq);
         // The same term from several segments is one term.
-        if !groups[at].terms.contains(&key) {
-            groups[at].terms.push(key);
-        }
+        groups[at].add(&key, u64::from(info.doc_freq));
     }
     groups
 }
@@ -905,6 +995,72 @@ mod tests {
         automaton_weight.set_expansion_rank(std::sync::Arc::new(|_key: &[u8]| 0));
         let _ = automaton_weight.scorer(searcher.segment_reader(0u32), 1.0)?;
         assert_eq!(sink.take_strings(), vec!["abb".to_string()]);
+        Ok(())
+    }
+
+    /// The cut settled from the doc-count bounds keeps the same groups as
+    /// the cut over every group's exact count, for every room.
+    #[test]
+    fn test_settle_cut_keeps_what_exact_counts_keep() -> crate::Result<()> {
+        let mut schema = Schema::builder();
+        let title = schema.add_text_field("title", STRING);
+        let index = Index::create_in_ram(schema.build());
+        let mut index_writer: IndexWriter = index.writer_for_tests()?;
+        // 40 forms (skewed counts), each with up to 3 zero-width variants; docs hold several
+        // variants of one form at times (the sum then counts a doc twice)
+        let mut seed = 7u64;
+        let mut next = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let variants = ["", "\"", "\"\""];
+        for _ in 0..600 {
+            let mut doc = crate::TantivyDocument::default();
+            for _ in 0..1 + next(4) {
+                // skewed: low forms common, high forms rare
+                let form = next(40) * next(40) / 40;
+                let v = variants[next(3) as usize];
+                doc.add_text(title, format!("x{v}{form:02}"));
+            }
+            index_writer.add_document(doc)?;
+        }
+        index_writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let inverted = searcher.segment_reader(0u32).inverted_index(title)?;
+        let zero_width = crate::termdict::ZeroWidthChars::new(b"\"");
+        let groups = || -> crate::Result<Vec<super::StrippedGroup>> {
+            let mut level = Vec::new();
+            let mut stream = inverted.terms().stream()?;
+            while stream.advance() {
+                level.push((stream.key().to_vec(), stream.value().clone()));
+            }
+            Ok(super::group_by_stripped(level, zero_width))
+        };
+        let kept = |mut g: Vec<super::StrippedGroup>, room: usize| {
+            g.sort_unstable_by(|a, b| {
+                b.doc_freq
+                    .cmp(&a.doc_freq)
+                    .then_with(|| a.stripped.cmp(&b.stripped))
+            });
+            let mut kept: Vec<Vec<u8>> = g.into_iter().take(room).map(|g| g.stripped).collect();
+            kept.sort();
+            kept
+        };
+        let mut read_fewer = false;
+        for room in 1..40 {
+            let mut exact = groups()?;
+            super::settle_cut(&[&inverted], &mut exact, room, true)?;
+            let mut settled = groups()?;
+            super::settle_cut(&[&inverted], &mut settled, room, false)?;
+            read_fewer |= settled
+                .iter()
+                .zip(&exact)
+                .any(|(s, e)| s.doc_freq != e.doc_freq);
+            assert_eq!(kept(settled, room), kept(exact, room), "room {room}");
+        }
+        assert!(read_fewer, "the bounds settled no group without reading it");
         Ok(())
     }
 
