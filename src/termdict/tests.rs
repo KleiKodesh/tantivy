@@ -519,6 +519,18 @@ fn test_zero_width_chars() {
     // bytes that are not valid UTF-8 are never zero-width
     assert_eq!(marks.term_len(&[b'a', 0xCC]), 2);
     assert_eq!(marks.strip(&[0xCC, 0x81, 0xCC]).as_ref(), &[0xCC]);
+    // strip_into: the same bytes as strip, into a reused buffer
+    let mut out = b"left over".to_vec();
+    for (zw, key) in [
+        (&marks, term.as_bytes()),
+        (&marks, &b"abc"[..]),
+        (&marks, &[0xCC, 0x81, 0xCC][..]),
+        (&quote, &b"a\"b"[..]),
+        (&none, &b"a\"b"[..]),
+    ] {
+        zw.strip_into(key, &mut out);
+        assert_eq!(out.as_slice(), zw.strip(key).as_ref());
+    }
     assert_eq!(
         ZeroWidthChars::NONE
             .with_ranges(&RANGES)

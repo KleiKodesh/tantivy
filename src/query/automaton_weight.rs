@@ -734,8 +734,11 @@ where
         }
         ranges.push((lower, None));
         use rayon::prelude::*;
+        // one range per job (`with_max_len(1)`): a thread done early steals
+        // single ranges, not halves of a long sequential run of ranges
         ranges
             .into_par_iter()
+            .with_max_len(1)
             .map(|(ge, lt)| self.full_walk_range(inverted, at, ge, lt, scope))
             .collect()
     }
@@ -752,6 +755,8 @@ where
     ) -> io::Result<FormSlots> {
         let term_dict = inverted.terms();
         let mut by_form: FormSlots = FormSlots::default();
+        // each term's form, stripped into one reused buffer
+        let mut form = Vec::new();
         let mut stream = match (ge, lt) {
             (None, None) => self.automaton_stream_with_keys(term_dict)?,
             _ => {
@@ -774,18 +779,17 @@ where
             }
             let key = stream.key();
             let rank = self.expansion_rank.as_ref().map(|r| r(key)).unwrap_or(0);
-            let form = self.zero_width.strip(key);
-            // a form seen before is found by its borrowed bytes (no copy per term)
-            if let Some(slot) = by_form.get_mut(form.as_ref()) {
+            self.zero_width.strip_into(key, &mut form);
+            // a form seen before is found by its bytes (no copy per term)
+            if let Some(slot) = by_form.get_mut(form.as_slice()) {
                 slot.0 = slot.0.min(rank);
                 slot.2.add_new_read(key, at, stream.value());
                 continue;
             }
             let chars = self.zero_width.term_len(key);
-            let form = form.into_owned();
             let mut group = StrippedGroup::new(form.clone());
             group.add_new_read(key, at, stream.value());
-            by_form.insert(form, (rank, chars, group));
+            by_form.insert(form.clone(), (rank, chars, group));
         }
         Ok(by_form)
     }
@@ -1604,6 +1608,56 @@ mod tests {
     }
 }
 
+/// From this many short lists on, [`short_list_bits`] reads them in parts on
+/// the current rayon pool. (The crate's tests split from 2 lists on.)
+const PARALLEL_SHORT_LISTS: usize = if cfg!(test) { 2 } else { 2048 };
+
+/// The docs of `infos` (lists shorter than one compression block: one block
+/// each, read whole), one bit each over the segment's `max_doc` docs; empty
+/// when they hold no doc. Each part of the lists is read with one reused
+/// reader; many lists are read in parts on the current rayon pool (a broad
+/// expansion holds thousands), then their docs set in one pass.
+fn short_list_bits(
+    inverted: &InvertedIndexReader,
+    infos: &[&TermInfo],
+    max_doc: DocId,
+) -> io::Result<Vec<u64>> {
+    let read = |part: &[&TermInfo]| -> io::Result<Vec<DocId>> {
+        let mut docs = Vec::new();
+        let mut reader: Option<BlockSegmentPostings> = None;
+        for info in part {
+            match reader.as_mut() {
+                Some(reader) => inverted.reset_block_postings_from_terminfo(info, reader)?,
+                None => {
+                    reader = Some(
+                        inverted.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?,
+                    )
+                }
+            }
+            docs.extend_from_slice(reader.as_ref().expect("opened above").docs());
+        }
+        Ok(docs)
+    };
+    let threads = rayon::current_num_threads();
+    let parts: Vec<Vec<DocId>> = if threads > 1 && infos.len() >= PARALLEL_SHORT_LISTS {
+        use rayon::prelude::*;
+        infos
+            .par_chunks(infos.len().div_ceil(threads * 4))
+            .map(read)
+            .collect::<io::Result<_>>()?
+    } else {
+        vec![read(infos)?]
+    };
+    if parts.iter().all(Vec::is_empty) {
+        return Ok(Vec::new());
+    }
+    let mut bits = vec![0u64; (max_doc as usize).div_ceil(64)];
+    for &doc in parts.iter().flatten().filter(|&&doc| doc < max_doc) {
+        bits[(doc / 64) as usize] |= 1u64 << (doc % 64);
+    }
+    Ok(bits)
+}
+
 /// Docs in one window of [`WindowedTermUnion`] (a power of two).
 const UNION_WINDOW: u32 = 1 << 16;
 
@@ -1616,7 +1670,7 @@ const UNION_WINDOW: u32 = 1 << 16;
 /// A list shorter than one compression block is one block, read whole when
 /// it is opened: such lists (most of a broad expansion's terms, e.g. the
 /// vocalized spellings of a word) go straight into one bitset over the
-/// segment, read with one reused reader, and only the longer lists are kept
+/// segment ([`short_list_bits`]), and only the longer lists are kept
 /// open and read window by window (a kept open list holds its decode
 /// buffers: thousands of them cost more to allocate, walk and drop than
 /// their docs cost to read).
@@ -1650,33 +1704,16 @@ impl WindowedTermUnion {
             .fold(0u64, |n, info| n + u64::from(info.doc_freq))
             .min(u64::from(max_doc)) as u32;
         let is_short = |info: &TermInfo| (info.doc_freq as usize) < COMPRESSION_BLOCK_SIZE;
-        let mut postings = Vec::with_capacity(infos.iter().filter(|info| !is_short(info)).count());
-        let mut short: Vec<u64> = Vec::new();
-        let mut reader: Option<BlockSegmentPostings> = None;
-        for info in infos {
-            if !is_short(info) {
-                let list = inverted.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?;
-                if !list.docs().is_empty() {
-                    postings.push((list, 0));
-                }
-                continue;
-            }
-            match reader.as_mut() {
-                Some(reader) => inverted.reset_block_postings_from_terminfo(info, reader)?,
-                None => {
-                    reader = Some(
-                        inverted.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?,
-                    )
-                }
-            }
-            let docs = reader.as_ref().expect("opened above").docs();
-            if short.is_empty() && !docs.is_empty() {
-                short = vec![0u64; (max_doc as usize).div_ceil(64)];
-            }
-            for &doc in docs.iter().filter(|&&doc| doc < max_doc) {
-                short[(doc / 64) as usize] |= 1u64 << (doc % 64);
+        let (short_infos, long_infos): (Vec<&TermInfo>, Vec<&TermInfo>) =
+            infos.iter().partition(|info| is_short(info));
+        let mut postings = Vec::with_capacity(long_infos.len());
+        for info in long_infos {
+            let list = inverted.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?;
+            if !list.docs().is_empty() {
+                postings.push((list, 0));
             }
         }
+        let short = short_list_bits(inverted, &short_infos, max_doc)?;
         let mut union = WindowedTermUnion {
             postings,
             short,

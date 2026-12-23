@@ -431,6 +431,35 @@ impl ZeroWidthChars {
             None => std::borrow::Cow::Borrowed(key),
         }
     }
+
+    /// [`strip`](Self::strip) into `out` (cleared first): a caller stripping
+    /// many terms reuses one buffer.
+    pub fn strip_into(&self, key: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        if self.is_empty() {
+            out.extend_from_slice(key);
+            return;
+        }
+        if !self.has_multibyte() {
+            out.extend(key.iter().copied().filter(|&b| !self.contains_byte(b)));
+            return;
+        }
+        let mut at = 0;
+        while at < key.len() {
+            let b = key[at];
+            let (zero, len) = if b.is_ascii() {
+                (self.contains_byte(b), 1)
+            } else if b & 0xC0 == 0x80 {
+                (false, 1)
+            } else {
+                self.multibyte_at(key, at)
+            };
+            if !zero {
+                out.extend_from_slice(&key[at..at + len]);
+            }
+            at += len;
+        }
+    }
 }
 
 /// One level of a shortest-first walk: every matching term of one length,
