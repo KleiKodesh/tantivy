@@ -626,15 +626,17 @@ impl<D: Document> IndexWriter<D> {
     ///
     /// `plan` runs on the merge thread with the readers of the merged segments (alive docs
     /// only) and returns every alive doc once, in the new order, and optionally new values
-    /// for `u64` fast fields (one per new doc). When the index has a sort field, the new
+    /// for `u64` fast fields (each a function of the doc's old address, see
+    /// `ReorderPlan::fast_field_values`). When the index has a sort field, the new
     /// order must be sorted by it (replace its values in the plan to renumber it);
     /// otherwise the merge fails. The merge publishes like [`merge`](Self::merge): the
     /// merged segments stay until the new one is complete. `control` cancels the merge (it
     /// then fails and changes nothing) and reports its progress. It runs at background
     /// priority when the writer was created with `low_priority_threads`.
     ///
-    /// The postings of each term are sorted in memory, so the merge needs memory for the
-    /// largest term's postings and positions, on top of a regular merge.
+    /// A big term's postings are reordered in windows of new doc ids (262,144 docs each),
+    /// read once per window, so the merge needs about what a regular merge needs plus one
+    /// window's postings and positions.
     pub fn merge_reordered(
         &mut self,
         segment_ids: &[SegmentId],
