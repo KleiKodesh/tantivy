@@ -143,6 +143,14 @@ impl SegmentManager {
         }
     }
 
+    /// True when every one of these segments is still in the index, all committed or all
+    /// uncommitted.
+    pub(crate) fn contains_all(&self, segment_ids: &[SegmentId]) -> bool {
+        let registers_lock = self.read();
+        registers_lock.committed.contains_all(segment_ids)
+            || registers_lock.uncommitted.contains_all(segment_ids)
+    }
+
     /// Marks a list of segments as in merge.
     ///
     /// Returns an error if some segments are missing, or if

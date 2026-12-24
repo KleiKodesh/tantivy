@@ -429,6 +429,9 @@ impl<D: Document> IndexWriter<D> {
 
     /// If there are some merging threads, blocks until they all finish their work and
     /// then drop the `IndexWriter`.
+    ///
+    /// Returns the error of a merge started by the merge policy that failed, unless a later merge
+    /// took its segments: the index stays valid, with those segments unmerged.
     pub fn wait_merging_threads(mut self) -> crate::Result<()> {
         // this will stop the indexing thread,
         // dropping the last reference to the segment_updater.
@@ -442,13 +445,10 @@ impl<D: Document> IndexWriter<D> {
                 .map_err(|_| error_in_index_worker_thread("Worker thread failed."))?;
         }
 
-        let result = self
-            .segment_updater
-            .wait_merging_thread()
-            .map_err(|_| error_in_index_worker_thread("Failed to join merging thread."));
+        let result = self.segment_updater.wait_merging_thread();
 
         if let Err(ref e) = result {
-            error!("Some merging thread failed {e:?}");
+            error!("Some merge failed {e:?}");
         }
 
         result
@@ -618,7 +618,7 @@ impl<D: Document> IndexWriter<D> {
         let merge_operation = self.segment_updater.make_merge_operation(segment_ids);
         let segment_updater = self.segment_updater.clone();
         // a caller waits for this merge: normal priority
-        segment_updater.start_merge(merge_operation, false)
+        segment_updater.start_merge(merge_operation)
     }
 
     /// Merges the given segments into one segment whose docs are in the order `plan`
@@ -645,7 +645,12 @@ impl<D: Document> IndexWriter<D> {
     ) -> FutureResult<Option<SegmentMeta>> {
         let merge_operation = self.segment_updater.make_merge_operation(segment_ids);
         let segment_updater = self.segment_updater.clone();
-        segment_updater.start_merge_with(merge_operation, true, Some(Reorder { plan, control }))
+        segment_updater.start_merge_with(
+            merge_operation,
+            true,
+            Some(Reorder { plan, control }),
+            false,
+        )
     }
 
     /// Closes the current document channel send.

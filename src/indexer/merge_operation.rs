@@ -39,11 +39,13 @@ impl MergeOperationInventory {
 ///
 /// This works by tracking merge operations. When considering computing
 /// merge candidates, we simply list tracked merge operations and remove
-/// their segments from possible merge candidates.
+/// their segments from possible merge candidates. A clone keeps the operation tracked.
+#[derive(Clone)]
 pub struct MergeOperation {
     inner: TrackedObject<InnerMergeOperation>,
 }
 
+#[derive(Clone)]
 pub(crate) struct InnerMergeOperation {
     target_opstamp: Opstamp,
     segment_ids: Vec<SegmentId>,

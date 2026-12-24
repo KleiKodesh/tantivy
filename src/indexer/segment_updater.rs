@@ -5,7 +5,7 @@ use std::io::Write;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
@@ -296,6 +296,9 @@ pub(crate) struct InnerSegmentUpdater {
     killed: AtomicBool,
     stamper: Stamper,
     merge_operations: MergeOperationInventory,
+    // The merges started by the merge policy that failed: nobody waits for their future, so
+    // `wait_merging_thread` reports them.
+    failed_policy_merges: Mutex<Vec<(Vec<SegmentId>, TantivyError)>>,
     low_priority_threads: bool,
 }
 
@@ -347,6 +350,7 @@ impl SegmentUpdater {
             killed: AtomicBool::new(false),
             stamper,
             merge_operations: Default::default(),
+            failed_policy_merges: Default::default(),
             low_priority_threads,
         })))
     }
@@ -521,23 +525,25 @@ impl SegmentUpdater {
     //
     // `segment_ids` is required to be non-empty.
     //
-    // `background`: the merge runs in the OS background mode when the writer has
-    // `low_priority_threads` (merges the merge policy starts; an explicitly
-    // requested merge has a caller waiting for it and runs at normal priority).
+    // An explicitly requested merge: a caller waits for it, so it runs at normal priority.
     pub fn start_merge(
         &self,
         merge_operation: MergeOperation,
-        background: bool,
     ) -> FutureResult<Option<SegmentMeta>> {
-        self.start_merge_with(merge_operation, background, None)
+        self.start_merge_with(merge_operation, false, None, false)
     }
 
     // `start_merge`, writing the merged segment in the order of `reorder` when given.
+    // `background`: the merge runs in the OS background mode when the writer has
+    // `low_priority_threads`.
+    // `policy`: the merge policy started it and nobody waits for the returned future: a failure
+    // is recorded for `wait_merging_thread`.
     pub(crate) fn start_merge_with(
         &self,
         merge_operation: MergeOperation,
         background: bool,
         reorder: Option<Reorder>,
+        policy: bool,
     ) -> FutureResult<Option<SegmentMeta>> {
         let background = background && self.low_priority_threads;
         assert!(
@@ -572,6 +578,13 @@ impl SegmentUpdater {
             // Its lifetime is used to track how many merging thread are currently running,
             // as well as which segment is currently in merge and therefore should not be
             // candidate for another merge.
+            // A policy's merge stays tracked until its failure is recorded, `end_merge` included.
+            let tracked = policy.then(|| merge_operation.clone());
+            let record_failure = |error: &TantivyError| {
+                if let Some(merge_operation) = &tracked {
+                    segment_updater.record_failed_merge(merge_operation.segment_ids(), error);
+                }
+            };
             let merge_panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 merge(
                     &segment_updater.index,
@@ -590,9 +603,10 @@ impl SegmentUpdater {
                     } else {
                         "UNKNOWN"
                     };
-                    let _send_result = merging_future_send.send(Err(TantivyError::SystemError(
-                        format!("Merge thread panicked: {panic_str}"),
-                    )));
+                    let merge_error =
+                        TantivyError::SystemError(format!("Merge thread panicked: {panic_str}"));
+                    record_failure(&merge_error);
+                    let _send_result = merging_future_send.send(Err(merge_error));
                     // Resume unwinding because we forced unwind safety with
                     // `std::panic::AssertUnwindSafe` Use a specific message so
                     // the panic_handler can double check that we properly caught the panic.
@@ -603,6 +617,9 @@ impl SegmentUpdater {
             match merge_res {
                 Ok(after_merge_segment_entry) => {
                     let res = segment_updater.end_merge(merge_operation, after_merge_segment_entry);
+                    if let Err(end_merge_error) = &res {
+                        record_failure(end_merge_error);
+                    }
                     let _send_result = merging_future_send.send(res);
                 }
                 Err(merge_error) => {
@@ -611,6 +628,7 @@ impl SegmentUpdater {
                         merge_operation.segment_ids().to_vec(),
                         merge_error
                     );
+                    record_failure(&merge_error);
                     if cfg!(test) && !reordered {
                         panic!("{merge_error:?}");
                     }
@@ -661,9 +679,31 @@ impl SegmentUpdater {
 
         for merge_operation in merge_candidates {
             // If a merge cannot be started this is not a fatal error.
-            // We do log a warning in `start_merge`.
-            drop(self.start_merge(merge_operation, true));
+            // We do log a warning in `start_merge_with`.
+            drop(self.start_merge_with(merge_operation, true, None, true));
         }
+    }
+
+    /// True when these segments were not merged: the writer still holds them all, or the saved
+    /// meta still lists them all (a merge whose `meta.json` could not be written).
+    fn stand_apart(&self, segment_ids: &[SegmentId]) -> bool {
+        if self.segment_manager.contains_all(segment_ids) {
+            return true;
+        }
+        let meta = self.load_meta();
+        segment_ids
+            .iter()
+            .all(|id| meta.segments.iter().any(|segment| segment.id() == *id))
+    }
+
+    /// Keeps the failure of a merge the merge policy started, dropping the earlier ones that no
+    /// longer matter (their segments merged since, or part of this larger merge).
+    fn record_failed_merge(&self, segment_ids: &[SegmentId], error: &TantivyError) {
+        let mut failed = self.failed_policy_merges.lock().unwrap();
+        failed.retain(|(earlier, _)| {
+            self.stand_apart(earlier) && !earlier.iter().all(|id| segment_ids.contains(id))
+        });
+        failed.push((segment_ids.to_vec(), error.clone()));
     }
 
     /// Queues a `end_merge` in the segment updater and blocks until it is successfully processed.
@@ -746,9 +786,17 @@ impl SegmentUpdater {
     ///
     /// Obsolete files will eventually be cleaned up
     /// by the directory garbage collector.
+    ///
+    /// Returns the error of the last merge started by the merge policy that failed and whose
+    /// segments still stand apart (a later merge of them settles it). The index stays valid: it
+    /// keeps those segments. A merge requested explicitly reports to its caller only.
     pub fn wait_merging_thread(&self) -> crate::Result<()> {
         self.merge_operations.wait_until_empty();
-        Ok(())
+        let mut failed = self.failed_policy_merges.lock().unwrap();
+        failed.retain(|(segment_ids, _)| self.stand_apart(segment_ids));
+        failed
+            .last()
+            .map_or(Ok(()), |(_, error)| Err(error.clone()))
     }
 }
 
@@ -758,13 +806,14 @@ mod tests {
     use crate::collector::TopDocs;
     use crate::directory::RamDirectory;
     use crate::fastfield::AliveBitSet;
-    use crate::index::{SegmentId, SegmentMetaInventory};
+    use crate::index::{SegmentComponent, SegmentId, SegmentMetaInventory};
     use crate::indexer::merge_policy::tests::MergeWheneverPossible;
     use crate::indexer::merger::IndexMerger;
     use crate::indexer::segment_updater::merge_filtered_segments;
+    use crate::indexer::NoMergePolicy;
     use crate::query::QueryParser;
     use crate::schema::*;
-    use crate::{Directory, DocAddress, Index, Segment};
+    use crate::{Directory, DocAddress, Index, IndexSettings, IndexWriter, Segment};
 
     #[test]
     fn test_segment_sort_large_max_doc() {
@@ -780,6 +829,51 @@ mod tests {
         assert_eq!(metas[0].max_doc(), (1u32 << 31) - 1);
         assert_eq!(metas[1].max_doc(), 50_000);
         assert_eq!(metas[2].max_doc(), 100);
+    }
+
+    /// A merge the policy started that fails (a broken segment file here) is the error of
+    /// `wait_merging_threads`, and the index keeps its segments; once a later merge took the
+    /// segments there is nothing to report.
+    #[test]
+    fn test_wait_merging_threads_reports_failed_policy_merge() -> crate::Result<()> {
+        for merged_later in [false, true] {
+            let mut schema_builder = Schema::builder();
+            let text_field = schema_builder.add_text_field("text", TEXT);
+            let directory = RamDirectory::create();
+            let index = Index::create(
+                directory.clone(),
+                schema_builder.build(),
+                IndexSettings::default(),
+            )?;
+            let mut index_writer: IndexWriter = index.writer_for_tests()?;
+            index_writer.set_merge_policy(Box::new(NoMergePolicy));
+            for _ in 0..2 {
+                index_writer.add_document(doc!(text_field=>"a"))?;
+                index_writer.commit()?;
+            }
+            let path = index.searchable_segments()?[0]
+                .meta()
+                .relative_path(SegmentComponent::Terms);
+            let sound = directory.atomic_read(&path).unwrap();
+            directory.atomic_write(&path, &vec![0xff; sound.len()])?;
+            index_writer.set_merge_policy(Box::new(MergeWheneverPossible));
+            index_writer.commit()?;
+            index_writer
+                .segment_updater()
+                .wait_merging_thread()
+                .unwrap_err();
+            assert_eq!(index.searchable_segment_ids()?.len(), 2);
+            if merged_later {
+                directory.atomic_write(&path, &sound)?;
+                let ids = index.searchable_segment_ids()?;
+                index_writer.merge(&ids).wait()?;
+                index_writer.wait_merging_threads()?;
+                assert_eq!(index.searchable_segment_ids()?.len(), 1);
+            } else {
+                index_writer.wait_merging_threads().unwrap_err();
+            }
+        }
+        Ok(())
     }
 
     #[test]
