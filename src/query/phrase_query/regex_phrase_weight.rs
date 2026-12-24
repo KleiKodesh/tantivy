@@ -1,23 +1,19 @@
 use std::sync::Arc;
 
-use common::BitSet;
 use tantivy_fst::Regex;
 
 use super::PhraseScorer;
 use crate::fieldnorm::FieldNormReader;
 use crate::index::SegmentReader;
-use crate::postings::{LoadedPostings, Postings, SegmentPostings, TermInfo};
 use crate::query::bm25::Bm25Weight;
 use crate::query::explanation::does_not_match;
-use crate::query::union::{BitSetPostingUnion, SimpleUnion};
-use crate::query::{AutomatonWeight, BitSetDocSet, EmptyScorer, Explanation, Scorer, Weight};
-use crate::schema::{Field, IndexRecordOption};
-use crate::{DocId, DocSet, InvertedIndexReader, Score};
-
-type UnionType = SimpleUnion<Box<dyn Postings + 'static>>;
+use crate::query::union::PositionedTermUnion;
+use crate::query::{AutomatonWeight, EmptyScorer, Explanation, Scorer, Weight};
+use crate::schema::Field;
+use crate::{DocId, DocSet, Score};
 
 /// The `RegexPhraseWeight` is the weight associated to a regex phrase query.
-/// See RegexPhraseWeight::get_union_from_term_infos for some design decisions.
+/// Each position's terms are read through a [`PositionedTermUnion`].
 pub struct RegexPhraseWeight {
     field: Field,
     phrase_terms: Vec<(usize, Arc<Regex>)>,
@@ -58,7 +54,7 @@ impl RegexPhraseWeight {
         &self,
         reader: &SegmentReader,
         boost: Score,
-    ) -> crate::Result<Option<PhraseScorer<UnionType>>> {
+    ) -> crate::Result<Option<PhraseScorer<PositionedTermUnion>>> {
         let similarity_weight_opt = self
             .similarity_weight_opt
             .as_ref()
@@ -77,7 +73,7 @@ impl RegexPhraseWeight {
             if term_infos.is_empty() {
                 return Ok(None);
             }
-            let union = Self::get_union_from_term_infos(&term_infos, reader, &inverted_index)?;
+            let union = PositionedTermUnion::open(&inverted_index, &term_infos, reader.max_doc())?;
 
             posting_lists.push((offset, union));
         }
@@ -88,176 +84,6 @@ impl RegexPhraseWeight {
             fieldnorm_reader,
             self.slop,
         )))
-    }
-
-    /// Add all docs of the term to the docset
-    fn add_to_bitset(
-        inverted_index: &InvertedIndexReader,
-        term_info: &TermInfo,
-        doc_bitset: &mut BitSet,
-    ) -> crate::Result<()> {
-        let mut block_segment_postings = inverted_index
-            .read_block_postings_from_terminfo(term_info, IndexRecordOption::Basic)?;
-        loop {
-            let docs = block_segment_postings.docs();
-            if docs.is_empty() {
-                break;
-            }
-            for &doc in docs {
-                doc_bitset.insert(doc);
-            }
-            block_segment_postings.advance();
-        }
-        Ok(())
-    }
-
-    /// This function generates a union of document sets from multiple term information
-    /// (`TermInfo`).
-    ///
-    /// It uses bucketing based on term frequency to optimize query performance and memory usage.
-    /// The terms are divided into buckets based on their document frequency (the number of
-    /// documents they appear in).
-    ///
-    /// ### Bucketing Strategy:
-    /// Once a bucket contains more than 512 terms, it is moved to the end of the list and replaced
-    /// with a new empty bucket.
-    ///
-    /// - **Sparse Term Buckets**: Terms with document frequency `< 100`.
-    ///
-    ///   Each sparse bucket contains:
-    ///   - A `BitSet` to efficiently track which document IDs are present in the bucket, which is
-    ///     used to drive the `DocSet`.
-    ///   - A `Vec<LoadedPostings>` to store the postings for each term in that bucket.
-    ///
-    /// - **Other Term Buckets**:
-    ///   - **Bucket 0**: Terms appearing in less than `0.1%` of documents.
-    ///   - **Bucket 1**: Terms appearing in `0.1%` to `1%` of documents.
-    ///   - **Bucket 2**: Terms appearing in `1%` to `10%` of documents.
-    ///   - **Bucket 3**: Terms appearing in more than `10%` of documents.
-    ///
-    ///   Each bucket contains:
-    ///   - A `BitSet` to efficiently track which document IDs are present in the bucket.
-    ///   - A `Vec<SegmentPostings>` to store the postings for each term in that bucket.
-    ///
-    /// ### Design Choices:
-    /// The main cost for a _unbucketed_ regex phrase query with a medium/high amount of terms is
-    /// the `append_positions_with_offset` from `Postings`.
-    /// We don't know which docsets hit, so we need to scan all of them to check if they contain the
-    /// docid.
-    /// The bucketing strategy groups less common DocSets together, so we can rule out the
-    /// whole docset group in many cases.
-    ///
-    /// E.g. consider the phrase "th* world"
-    /// It contains the term "the", which may occur in almost all documents.
-    /// It may also contain 10_000s very rare terms like "theologian".
-    ///
-    /// For very low-frequency terms (sparse terms), we use `LoadedPostings` and aggregate
-    /// their document IDs into a `BitSet`, which is more memory-efficient than using
-    /// `SegmentPostings`. E.g. 100_000 terms with SegmentPostings would consume 184MB.
-    /// `SegmentPostings` uses memory equivalent to 460 docids. The 100 docs limit should be
-    /// fine as long as a term doesn't have too many positions per doc.
-    ///
-    /// ### Future Optimization:
-    /// A larger performance improvement would be an additional partitioning of the space
-    /// vertically of u16::MAX blocks, where we mark which docset ord has values in each block.
-    /// E.g. partitioning in a index with 5 million documents this would reduce the number of
-    /// docsets to scan to around 1/20 in the sparse term bucket where the terms only have a few
-    /// docs. For higher cardinality buckets this is irrelevant as they are in most blocks.
-    ///
-    /// Use Roaring Bitmaps for sparse terms. The full bitvec is main memory consumer currently.
-    pub(crate) fn get_union_from_term_infos(
-        term_infos: &[TermInfo],
-        reader: &SegmentReader,
-        inverted_index: &InvertedIndexReader,
-    ) -> crate::Result<UnionType> {
-        let max_doc = reader.max_doc();
-
-        // Buckets for sparse terms
-        let mut sparse_buckets: Vec<(BitSet, Vec<LoadedPostings>)> =
-            vec![(BitSet::with_max_value(max_doc), Vec::new())];
-
-        // Buckets for other terms based on document frequency percentages:
-        // - Bucket 0: Terms appearing in less than 0.1% of documents
-        // - Bucket 1: Terms appearing in 0.1% to 1% of documents
-        // - Bucket 2: Terms appearing in 1% to 10% of documents
-        // - Bucket 3: Terms appearing in more than 10% of documents
-        let mut buckets: Vec<(BitSet, Vec<SegmentPostings>)> = (0..4)
-            .map(|_| (BitSet::with_max_value(max_doc), Vec::new()))
-            .collect();
-
-        const SPARSE_TERM_DOC_THRESHOLD: u32 = 100;
-
-        for term_info in term_infos {
-            let mut term_posting = inverted_index
-                .read_postings_from_terminfo(term_info, IndexRecordOption::WithFreqsAndPositions)?;
-            let num_docs = term_posting.doc_freq();
-
-            if num_docs < SPARSE_TERM_DOC_THRESHOLD {
-                let current_bucket = &mut sparse_buckets[0];
-                Self::add_to_bitset(inverted_index, term_info, &mut current_bucket.0)?;
-                let docset = LoadedPostings::load(&mut term_posting);
-                current_bucket.1.push(docset);
-
-                // Move the bucket to the end if the term limit is reached
-                if current_bucket.1.len() == 512 {
-                    sparse_buckets.push((BitSet::with_max_value(max_doc), Vec::new()));
-                    let end_index = sparse_buckets.len() - 1;
-                    sparse_buckets.swap(0, end_index);
-                }
-            } else {
-                // Calculate the percentage of documents the term appears in
-                let doc_freq_percentage = (num_docs as f32) / (max_doc as f32) * 100.0;
-
-                // Determine the appropriate bucket based on percentage thresholds
-                let bucket_index = if doc_freq_percentage < 0.1 {
-                    0
-                } else if doc_freq_percentage < 1.0 {
-                    1
-                } else if doc_freq_percentage < 10.0 {
-                    2
-                } else {
-                    3
-                };
-                let bucket = &mut buckets[bucket_index];
-
-                // Add term postings to the appropriate bucket
-                Self::add_to_bitset(inverted_index, term_info, &mut bucket.0)?;
-                bucket.1.push(term_posting);
-
-                // Move the bucket to the end if the term limit is reached
-                if bucket.1.len() == 512 {
-                    buckets.push((BitSet::with_max_value(max_doc), Vec::new()));
-                    let end_index = buckets.len() - 1;
-                    buckets.swap(bucket_index, end_index);
-                }
-            }
-        }
-
-        // Build unions for sparse term buckets
-        let sparse_term_docsets: Vec<_> = sparse_buckets
-            .into_iter()
-            .filter(|(_, postings)| !postings.is_empty())
-            .map(|(bitset, postings)| {
-                BitSetPostingUnion::build(postings, BitSetDocSet::from(bitset))
-            })
-            .collect();
-        let sparse_term_unions = SimpleUnion::build(sparse_term_docsets);
-
-        // Build unions for other term buckets
-        let bitset_unions_per_bucket: Vec<_> = buckets
-            .into_iter()
-            .filter(|(_, postings)| !postings.is_empty())
-            .map(|(bitset, postings)| {
-                BitSetPostingUnion::build(postings, BitSetDocSet::from(bitset))
-            })
-            .collect();
-        let other_union = SimpleUnion::build(bitset_unions_per_bucket);
-
-        let union: SimpleUnion<Box<dyn Postings + 'static>> =
-            SimpleUnion::build(vec![Box::new(sparse_term_unions), Box::new(other_union)]);
-
-        // Return a union of sparse term unions and other term unions
-        Ok(union)
     }
 }
 
@@ -342,6 +168,51 @@ mod tests {
             }
             prop_assert_eq!(phrase_scorer.advance(), TERMINATED);
         }
+    }
+
+    /// A term standing twice at one position counts once in the phrase, from
+    /// a short posting list and from one of several blocks.
+    #[test]
+    pub fn test_phrase_regex_term_twice_at_a_position() -> crate::Result<()> {
+        use crate::schema::{Schema, TEXT};
+        use crate::tokenizer::{PreTokenizedString, Token};
+        use crate::{Index, IndexWriter, TantivyDocument};
+
+        let token = |text: &str, position| Token {
+            position,
+            text: text.to_string(),
+            ..Token::default()
+        };
+        let text = PreTokenizedString {
+            text: "a b".to_string(),
+            tokens: vec![token("a", 0), token("a", 0), token("b", 1), token("b", 1)],
+        };
+        for docs in [3, 300] {
+            let mut schema_builder = Schema::builder();
+            let field = schema_builder.add_text_field("text", TEXT);
+            let index = Index::create_in_ram(schema_builder.build());
+            let mut writer: IndexWriter = index.writer_for_tests()?;
+            for _ in 0..docs {
+                let mut doc = TantivyDocument::default();
+                doc.add_pre_tokenized_text(field, text.clone());
+                writer.add_document(doc)?;
+            }
+            writer.commit()?;
+            let searcher = index.reader()?.searcher();
+            let query = RegexPhraseQuery::new(field, vec!["a".into(), "b".into()]);
+            let weight =
+                query.regex_phrase_weight(EnableScoring::enabled_from_searcher(&searcher))?;
+            let mut scorer = weight
+                .phrase_scorer(searcher.segment_reader(0), 1.0)?
+                .unwrap();
+            for doc in 0..docs {
+                assert_eq!(scorer.doc(), doc);
+                assert_eq!(scorer.phrase_count(), 1);
+                scorer.advance();
+            }
+            assert_eq!(scorer.doc(), TERMINATED);
+        }
+        Ok(())
     }
 
     #[test]

@@ -1760,20 +1760,19 @@ mod tests {
     }
 }
 
-/// From this many short lists on, [`short_list_bits`] reads them in parts on
+/// From this many short lists on, [`read_short_lists`] reads them in parts on
 /// the current rayon pool. (The crate's tests split from 2 lists on.)
 const PARALLEL_SHORT_LISTS: usize = if cfg!(test) { 2 } else { 2048 };
 
 /// The docs of `infos` (lists shorter than one compression block: one block
-/// each, read whole), one bit each over the segment's `max_doc` docs; empty
-/// when they hold no doc. Each part of the lists is read with one reused
-/// reader; many lists are read in parts on the current rayon pool (a broad
-/// expansion holds thousands), then their docs set in one pass.
-fn short_list_bits(
+/// each, read whole), one list after the other in the order of `infos`, in
+/// parts to be read in order. Each part is read with one reused reader; many
+/// lists are read in parts on the current rayon pool (a broad expansion holds
+/// thousands).
+fn read_short_lists(
     inverted: &InvertedIndexReader,
     infos: &[&TermInfo],
-    max_doc: DocId,
-) -> io::Result<Vec<u64>> {
+) -> io::Result<Vec<Vec<DocId>>> {
     let read = |part: &[&TermInfo]| -> io::Result<Vec<DocId>> {
         let mut docs = Vec::new();
         let mut reader: Option<BlockSegmentPostings> = None;
@@ -1791,30 +1790,41 @@ fn short_list_bits(
         Ok(docs)
     };
     let threads = rayon::current_num_threads();
-    let parts: Vec<Vec<DocId>> = if threads > 1 && infos.len() >= PARALLEL_SHORT_LISTS {
+    if threads > 1 && infos.len() >= PARALLEL_SHORT_LISTS {
         use rayon::prelude::*;
         infos
             .par_chunks(infos.len().div_ceil(threads * 4))
             .map(read)
-            .collect::<io::Result<_>>()?
+            .collect()
     } else {
-        vec![read(infos)?]
-    };
+        Ok(vec![read(infos)?])
+    }
+}
+
+/// The docs of [`read_short_lists`]' parts, one bit each over the segment's
+/// `max_doc` docs; empty when they hold no doc.
+fn short_list_bits(parts: &[Vec<DocId>], max_doc: DocId) -> Vec<u64> {
     if parts.iter().all(Vec::is_empty) {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let mut bits = vec![0u64; (max_doc as usize).div_ceil(64)];
     for &doc in parts.iter().flatten().filter(|&&doc| doc < max_doc) {
         bits[(doc / 64) as usize] |= 1u64 << (doc % 64);
     }
-    Ok(bits)
+    bits
 }
 
-/// Docs in one window of [`WindowedTermUnion`] (a power of two).
+/// Whether `info`'s posting list is shorter than one compression block (see
+/// [`WindowedTermUnion`]).
+pub(crate) fn is_short_list(info: &TermInfo) -> bool {
+    (info.doc_freq as usize) < COMPRESSION_BLOCK_SIZE
+}
+
+/// Docs in one window of an [`AutomatonWeight`] scorer's [`WindowedTermUnion`].
 const UNION_WINDOW: u32 = 1 << 16;
 
 /// The union of the matched terms' postings, filled into a bitset one window
-/// of [`UNION_WINDOW`] docs at a time as the scorer moves on: the first docs
+/// of `window` docs at a time as the scorer moves on: the first docs
 /// come after reading only the postings blocks of the first window, not every
 /// posting of every matched term (a broad expansion holds millions). Each
 /// posting list is read once, in order, as a whole-segment bitset would.
@@ -1826,7 +1836,7 @@ const UNION_WINDOW: u32 = 1 << 16;
 /// open and read window by window (a kept open list holds its decode
 /// buffers: thousands of them cost more to allocate, walk and drop than
 /// their docs cost to read).
-struct WindowedTermUnion {
+pub(crate) struct WindowedTermUnion {
     /// Each longer term's postings and the cursor in its loaded block
     /// (exhausted lists are dropped).
     postings: Vec<(BlockSegmentPostings, usize)>,
@@ -1836,6 +1846,8 @@ struct WindowedTermUnion {
     /// The window's docs, one bit each, relative to `start`.
     words: Vec<u64>,
     start: DocId,
+    /// Docs in one window (a power of two, at least 64).
+    window: u32,
     /// The word of `words` being read and its bits not yet returned.
     word: usize,
     bits: u64,
@@ -1851,13 +1863,26 @@ impl WindowedTermUnion {
         infos: &[TermInfo],
         max_doc: DocId,
     ) -> io::Result<WindowedTermUnion> {
+        Ok(Self::open_with_short_docs(inverted, infos, max_doc, UNION_WINDOW)?.0)
+    }
+
+    /// [`open`](Self::open) with windows of `window` docs (a power of two, at
+    /// least 64); also returns the docs of the short lists
+    /// ([`is_short_list`]), one list after the other in the order of `infos`,
+    /// in parts to be read in order.
+    pub(crate) fn open_with_short_docs(
+        inverted: &InvertedIndexReader,
+        infos: &[TermInfo],
+        max_doc: DocId,
+        window: u32,
+    ) -> io::Result<(WindowedTermUnion, Vec<Vec<DocId>>)> {
+        debug_assert!(window.is_power_of_two() && window >= 64);
         let size_hint = infos
             .iter()
             .fold(0u64, |n, info| n + u64::from(info.doc_freq))
             .min(u64::from(max_doc)) as u32;
-        let is_short = |info: &TermInfo| (info.doc_freq as usize) < COMPRESSION_BLOCK_SIZE;
         let (short_infos, long_infos): (Vec<&TermInfo>, Vec<&TermInfo>) =
-            infos.iter().partition(|info| is_short(info));
+            infos.iter().partition(|info| is_short_list(info));
         let mut postings = Vec::with_capacity(long_infos.len());
         for info in long_infos {
             let list = inverted.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?;
@@ -1865,12 +1890,14 @@ impl WindowedTermUnion {
                 postings.push((list, 0));
             }
         }
-        let short = short_list_bits(inverted, &short_infos, max_doc)?;
+        let short_docs = read_short_lists(inverted, &short_infos)?;
+        let short = short_list_bits(&short_docs, max_doc);
         let mut union = WindowedTermUnion {
             postings,
             short,
-            words: vec![0u64; (UNION_WINDOW / 64) as usize],
+            words: vec![0u64; (window / 64) as usize],
             start: 0,
+            window,
             word: 0,
             bits: 0,
             max_doc,
@@ -1878,7 +1905,7 @@ impl WindowedTermUnion {
             size_hint,
         };
         union.doc = union.next_window(0);
-        Ok(union)
+        Ok((union, short_docs))
     }
 
     /// The first doc of the short lists at or after `from`, when one is
@@ -1926,7 +1953,7 @@ impl WindowedTermUnion {
                 self.short = Vec::new();
                 return TERMINATED;
             }
-            self.start = first & !(UNION_WINDOW - 1);
+            self.start = first & !(self.window - 1);
             self.fill();
             self.word = ((first - self.start) / 64) as usize;
             self.bits = self.words[self.word] & (!0u64 << ((first - self.start) % 64));
@@ -1934,7 +1961,7 @@ impl WindowedTermUnion {
             if doc != TERMINATED {
                 return doc;
             }
-            from = self.start + UNION_WINDOW;
+            from = self.start + self.window;
         }
     }
 
@@ -1946,7 +1973,7 @@ impl WindowedTermUnion {
         let copied = short.len().min(self.words.len());
         self.words[..copied].copy_from_slice(&short[..copied]);
         self.words[copied..].iter_mut().for_each(|w| *w = 0);
-        let end = self.start.saturating_add(UNION_WINDOW);
+        let end = self.start.saturating_add(self.window);
         let start = self.start;
         let words = &mut self.words;
         self.postings.retain_mut(|(p, at)| loop {
@@ -2021,7 +2048,7 @@ impl DocSet for WindowedTermUnion {
         self.doc = if doc != TERMINATED {
             doc
         } else {
-            let next = self.start.saturating_add(UNION_WINDOW);
+            let next = self.start.saturating_add(self.window);
             if next >= self.max_doc {
                 self.postings.clear();
                 TERMINATED
@@ -2041,7 +2068,7 @@ impl DocSet for WindowedTermUnion {
             self.doc = TERMINATED;
             return TERMINATED;
         }
-        if target < self.start.saturating_add(UNION_WINDOW) {
+        if target < self.start.saturating_add(self.window) {
             let at = target - self.start;
             self.word = (at / 64) as usize;
             self.bits = self.words[self.word] & (!0u64 << (at % 64));
@@ -2068,7 +2095,7 @@ impl DocSet for WindowedTermUnion {
 
 impl WindowedTermUnion {
     fn advance_past_window(&mut self) -> DocId {
-        let next = self.start.saturating_add(UNION_WINDOW);
+        let next = self.start.saturating_add(self.window);
         self.doc = if next >= self.max_doc {
             self.postings.clear();
             TERMINATED

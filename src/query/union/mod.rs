@@ -1,9 +1,11 @@
-mod bitset_union;
 mod buffered_union;
+mod doc_union;
+mod positioned_union;
 mod simple_union;
 
-pub use bitset_union::BitSetPostingUnion;
 pub use buffered_union::BufferedUnionScorer;
+pub use doc_union::DocUnion;
+pub(crate) use positioned_union::PositionedTermUnion;
 pub use simple_union::SimpleUnion;
 
 #[cfg(test)]
@@ -11,14 +13,11 @@ mod tests {
 
     use std::collections::BTreeSet;
 
-    use common::BitSet;
-
     use super::{SimpleUnion, *};
     use crate::docset::{DocSet, SeekDangerResult, TERMINATED};
     use crate::postings::tests::test_skip_against_unoptimized;
     use crate::query::score_combiner::DoNothingCombiner;
-    use crate::query::union::bitset_union::BitSetPostingUnion;
-    use crate::query::{BitSetDocSet, ConstScorer, VecDocSet};
+    use crate::query::{ConstScorer, VecDocSet};
     use crate::{tests, DocId};
 
     fn vec_doc_set_from_docs_list(
@@ -41,34 +40,13 @@ mod tests {
         ))
     }
 
-    fn posting_list_union_from_docs_list(docs_list: &[Vec<DocId>]) -> Box<dyn DocSet> {
-        Box::new(BitSetPostingUnion::build(
-            vec_doc_set_from_docs_list(docs_list).collect::<Vec<VecDocSet>>(),
-            bitset_from_docs_list(docs_list),
-        ))
-    }
     fn simple_union_from_docs_list(docs_list: &[Vec<DocId>]) -> Box<dyn DocSet> {
         Box::new(SimpleUnion::build(
             vec_doc_set_from_docs_list(docs_list).collect::<Vec<VecDocSet>>(),
         ))
     }
-    fn bitset_from_docs_list(docs_list: &[Vec<DocId>]) -> BitSetDocSet {
-        let max_doc = docs_list
-            .iter()
-            .flat_map(|docs| docs.iter().copied())
-            .max()
-            .unwrap_or(0);
-        let mut doc_bitset = BitSet::with_max_value(max_doc + 1);
-        for docs in docs_list {
-            for &doc in docs {
-                doc_bitset.insert(doc);
-            }
-        }
-        BitSetDocSet::from(doc_bitset)
-    }
     fn aux_test_union(docs_list: &[Vec<DocId>]) {
         for constructor in [
-            posting_list_union_from_docs_list,
             simple_union_from_docs_list,
             union_from_docs_list,
         ] {
@@ -119,31 +97,25 @@ mod tests {
     }
 
     fn test_docid_with_skip(vecs: &[Vec<DocId>], skip_targets: &[DocId]) {
-        let mut union1 = posting_list_union_from_docs_list(vecs);
-        let mut union2 = simple_union_from_docs_list(vecs);
-        let mut union3 = union_from_docs_list(vecs);
+        let mut union1 = simple_union_from_docs_list(vecs);
+        let mut union2 = union_from_docs_list(vecs);
 
         // Check initial sequential advance
         while union1.doc() != TERMINATED {
             assert_eq!(union1.doc(), union2.doc());
-            assert_eq!(union1.doc(), union3.doc());
             assert_eq!(union1.advance(), union2.advance());
-            assert_eq!(union1.doc(), union3.advance());
         }
 
         // Reset and test seek functionality
-        let mut union1 = posting_list_union_from_docs_list(vecs);
-        let mut union2 = simple_union_from_docs_list(vecs);
-        let mut union3 = union_from_docs_list(vecs);
+        let mut union1 = simple_union_from_docs_list(vecs);
+        let mut union2 = union_from_docs_list(vecs);
 
         for &seek_docid in skip_targets {
             union1.seek(seek_docid);
             union2.seek(seek_docid);
-            union3.seek(seek_docid);
 
-            // Verify that all unions have the same document after seeking
-            assert_eq!(union3.doc(), union1.doc());
-            assert_eq!(union3.doc(), union2.doc());
+            // Verify that both unions have the same document after seeking
+            assert_eq!(union1.doc(), union2.doc());
         }
     }
 
@@ -170,7 +142,6 @@ mod tests {
 
     fn test_aux_union_skip(docs_list: &[Vec<DocId>], skip_targets: Vec<DocId>) {
         for constructor in [
-            posting_list_union_from_docs_list,
             simple_union_from_docs_list,
             union_from_docs_list,
         ] {
@@ -216,7 +187,7 @@ mod tests {
 
     #[test]
     fn test_union_skip_corner_case3() {
-        let mut docset = posting_list_union_from_docs_list(&[vec![0u32, 5u32], vec![1u32, 4u32]]);
+        let mut docset = simple_union_from_docs_list(&[vec![0u32, 5u32], vec![1u32, 4u32]]);
         assert_eq!(docset.doc(), 0u32);
         assert_eq!(docset.seek(0u32), 0u32);
         assert_eq!(docset.seek(0u32), 0u32);

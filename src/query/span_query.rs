@@ -3,10 +3,11 @@
 //! regex automaton, or any custom [`Automaton`] (e.g. a language-specific
 //! prefix/suffix walk).
 //!
-//! Each slot's matching terms are opened WITH positions and unioned into one
-//! positioned posting list ("any word of this slot"), the way
-//! `RegexPhraseQuery` does for regexes. Slots are intersected by doc, then
-//! each candidate doc's positions are checked against per-gap distances.
+//! Each slot's matching terms are unioned into one positioned posting list
+//! ("any word of this slot", a `PositionedTermUnion`, as in
+//! `RegexPhraseQuery`), read as far as the slots ask. Slots are intersected by
+//! doc, then each candidate doc's positions are checked against per-gap
+//! distances.
 //!
 //! - Gaps are counted as words BETWEEN two slots: gap 0 = adjacent.
 //! - Each gap has its own maximum (`a –2– b –5– c`).
@@ -32,11 +33,11 @@ use std::sync::Arc;
 
 use tantivy_fst::Automaton;
 
-use super::phrase_query::RegexPhraseWeight;
 use crate::docset::{DocSet, TERMINATED};
 use crate::index::SegmentReader;
 use crate::postings::{Postings, TermInfo};
 use crate::query::explanation::does_not_match;
+use crate::query::union::PositionedTermUnion;
 use crate::query::{
     AutomatonWeight, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight,
 };
@@ -173,8 +174,6 @@ struct SpanWeight {
     window: Option<u32>,
 }
 
-type SlotPostings = crate::query::union::SimpleUnion<Box<dyn Postings + 'static>>;
-
 impl SpanWeight {
     fn span_scorer(
         &self,
@@ -190,10 +189,10 @@ impl SpanWeight {
             if term_infos.is_empty() {
                 return Ok(None); // a slot with no terms can't match
             }
-            slots.push(RegexPhraseWeight::get_union_from_term_infos(
-                &term_infos,
-                reader,
+            slots.push(PositionedTermUnion::open(
                 &inverted_index,
+                &term_infos,
+                reader.max_doc(),
             )?);
         }
         Ok(Some(SpanScorer::new(
@@ -238,7 +237,7 @@ impl Weight for SpanWeight {
 
 /// Leapfrog intersection of the slot unions + per-doc span check.
 struct SpanScorer {
-    slots: Vec<SlotPostings>,
+    slots: Vec<PositionedTermUnion>,
     gaps: Vec<u32>,
     ordered: bool,
     window: Option<u32>,
@@ -257,7 +256,7 @@ struct SpanScorer {
 
 impl SpanScorer {
     fn new(
-        slots: Vec<SlotPostings>,
+        slots: Vec<PositionedTermUnion>,
         gaps: Vec<u32>,
         ordered: bool,
         window: Option<u32>,
