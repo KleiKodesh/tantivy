@@ -207,13 +207,13 @@ impl SpanWeight {
 }
 
 impl Weight for SpanWeight {
-    /// The slots' terms as the scorer reads them: in order, up to the
-    /// first slot with none (the scorer stops there too).
+    /// Every slot's terms in this segment, also after a slot with none
+    /// (where the scorer stops: nothing can match here). A caller that
+    /// combines segments (a cross-line pair whose two lines sit in different
+    /// segments) needs each slot's terms of every segment.
     fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
         for slot in &self.slots {
-            if slot.match_term_infos(reader)?.is_empty() {
-                break;
-            }
+            slot.match_term_infos(reader)?;
         }
         Ok(())
     }

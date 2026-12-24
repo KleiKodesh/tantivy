@@ -110,8 +110,9 @@ pub trait Weight: Send + Sync + 'static {
     /// weight and the weights it holds carry with their matched terms in
     /// `reader`, as building a scorer does, without opening any postings
     /// where a weight knows how (an automaton weight walks its dictionary
-    /// only; a boolean weight asks each `Must` and `Should` clause, also
-    /// those its scorer would skip). The default builds the scorer.
+    /// only; a boolean weight asks each `Must` and `Should` clause and a span
+    /// weight each slot, also those their scorers would skip). The default
+    /// builds the scorer.
     fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
         self.scorer(reader, 1.0).map(|_| ())
     }
