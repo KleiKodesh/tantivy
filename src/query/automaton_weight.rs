@@ -357,6 +357,45 @@ where
         self.expansion_rank.is_none() && self.json_path_bytes.is_none()
     }
 
+    /// Every match as slots when there are fewer slots than `cap`, by a plain
+    /// depth-first stream of each dictionary (no level frontier held); None
+    /// as soon as the cap is reached (the shortest-first walk then decides
+    /// which slots are kept). With fewer than `cap` slots every match is kept
+    /// whatever the order, so the result is the shortest-first walk's set
+    /// (and a pinned term then never pushes one out). A pattern whose
+    /// matches are few but whose live prefixes cover most of the dictionary
+    /// (e.g. a regex asking for 15 letters or more) is read here without the
+    /// frontier of every level (issue #55 item 6).
+    fn all_under_cap(
+        &self,
+        indexes: &[&InvertedIndexReader],
+        dicts: &[&TermDictionary],
+        cap: usize,
+        scopes: Option<&Scopes>,
+    ) -> io::Result<Option<Vec<StrippedGroup>>> {
+        let mut forms: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
+        let mut all = Vec::new();
+        for (at, dict) in dicts.iter().enumerate() {
+            let mut stream = self.automaton_stream_with_keys(dict)?;
+            while stream.advance() {
+                let info = stream.value();
+                if !in_scope(scopes, indexes, at as u32, info)? {
+                    continue;
+                }
+                let key = stream.key();
+                let stripped = self.zero_width.strip(key);
+                if !forms.contains(stripped.as_ref()) {
+                    if forms.len() + 1 >= cap {
+                        return Ok(None);
+                    }
+                    forms.insert(stripped.into_owned());
+                }
+                all.push((key.to_vec(), info.clone(), at as u32));
+            }
+        }
+        Ok(Some(group_by_stripped(all, self.zero_width)))
+    }
+
     /// Level-by-level walk of the dictionaries in lockstep (shortest level of
     /// any dictionary first); stops at `cap` slots. A slot is one
     /// zero-width-stripped form; its document count is summed over its terms
@@ -372,6 +411,9 @@ where
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
         let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let automaton: &A = &self.automaton;
+        if let Some(all) = self.all_under_cap(indexes, &dicts, cap, scopes)? {
+            return Ok((all, false));
+        }
         let mut walks: Vec<_> = dicts
             .iter()
             .map(|dict| dict.search_shortest_first(automaton, self.zero_width))
