@@ -192,7 +192,17 @@ pub struct AutomatonWeight<A> {
     // builds one per doc range) take them from here instead of walking the
     // dictionary again (issue #55 items 27, 34). Lives as long as the
     // weight, i.e. one search; no state is kept across searches.
-    segment_terms: Mutex<Vec<(SegmentId, Arc<Vec<TermInfo>>)>>,
+    // Cleared by every setter (a changed weight walks again).
+    segment_terms: Mutex<Vec<(SegmentId, Arc<SegmentTerms>)>>,
+}
+
+/// One segment's walk (see `AutomatonWeight::segment_terms`): its term
+/// infos, the keys for the sink (sorted; None without a sink) and whether
+/// the cap left out a matching term.
+struct SegmentTerms {
+    infos: Vec<TermInfo>,
+    keys: Option<Vec<Vec<u8>>>,
+    truncated: bool,
 }
 
 /// The capped expansion over several segments.
@@ -254,6 +264,7 @@ where
     /// Copies every term the automaton matches into `sink` whenever a scorer
     /// is built (once per segment). See [`MatchedTermsSink`].
     pub fn set_matched_terms_sink(&mut self, sink: MatchedTermsSink) {
+        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.matched_terms_sink = Some(sink);
     }
 
@@ -291,6 +302,7 @@ where
     /// searches depth first for one more match (stopping at the first; when
     /// none exists it may visit the rest of the matching subtree).
     pub fn set_max_expansions(&mut self, cap: usize) {
+        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.max_expansions = Some(cap);
     }
 
@@ -301,6 +313,7 @@ where
     /// how the index is split into segments. Computed once, by the first
     /// scorer. With one segment this is the per-segment cap and costs nothing.
     pub fn set_cap_across_segments(&mut self, segments: &[SegmentReader]) {
+        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.cap_segments = (segments.len() > 1).then(|| segments.to_vec());
     }
 
@@ -309,6 +322,7 @@ where
     /// they would not rank among the best `cap`; the worst kept slot makes
     /// room.
     pub fn set_pinned_terms(&mut self, terms: Vec<Vec<u8>>) {
+        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.pinned_terms = terms;
     }
 
@@ -320,11 +334,13 @@ where
     /// postings are read to the scope's first ranges (a seek per range): for
     /// a narrow scope. Without a cap it does nothing.
     pub fn set_term_scope(&mut self, scope: TermScope) {
+        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.term_scope = Some(scope);
     }
 
     /// The primary key the cap sorts by (e.g. a fuzzy match's edit distance).
     pub fn set_expansion_rank(&mut self, rank: ExpansionRank) {
+        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.expansion_rank = Some(rank);
     }
 
@@ -333,6 +349,7 @@ where
     /// combining mark the tokenizer keeps. Under a cap, terms that differ only
     /// in them are one slot. See [`ZeroWidthChars`].
     pub fn set_zero_width_chars(&mut self, zero_width: ZeroWidthChars) {
+        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.zero_width = zero_width;
     }
 
@@ -633,23 +650,50 @@ where
         inverted: &InvertedIndexReader,
     ) -> io::Result<Vec<TermInfo>> {
         let id = reader.segment_id();
-        let known = |terms: &[(SegmentId, Arc<Vec<TermInfo>>)]| {
+        let known = |terms: &[(SegmentId, Arc<SegmentTerms>)]| {
             terms.iter().find(|(s, _)| *s == id).map(|(_, t)| t.clone())
         };
         let lock = || self.segment_terms.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(infos) = known(&lock()) {
-            return Ok((*infos).clone());
+        let known_now = known(&lock());
+        let walked = match known_now {
+            Some(walked) => {
+                // the sink may have been drained since: report the keys
+                // again, inserting only the missing ones (no copy of the rest)
+                if let (Some(sink), Some(keys)) = (&self.matched_terms_sink, &walked.keys) {
+                    let mut set = sink.lock();
+                    for key in keys {
+                        if !set.contains(key) {
+                            set.insert(key.clone());
+                        }
+                    }
+                }
+                walked
+            }
+            None => {
+                // Walked outside the lock (the walk may run rayon work, and a
+                // thread blocked on the lock could run a stolen job that asks
+                // it: see `global_terms`); scorers built at the same moment
+                // may each walk, with the same result, the first stored is
+                // kept.
+                let walked = Arc::new(self.walk_matched_terms(reader, inverted)?);
+                if let (Some(sink), Some(keys)) = (&self.matched_terms_sink, &walked.keys) {
+                    // one sorted batch, not one tree insert each
+                    let mut batch: BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
+                    sink.lock().append(&mut batch);
+                }
+                let mut terms = lock();
+                if known(&terms).is_none() {
+                    terms.push((id, walked.clone()));
+                }
+                walked
+            }
+        };
+        if walked.truncated {
+            if let Some(sink) = &self.matched_terms_sink {
+                sink.mark_truncated();
+            }
         }
-        // Walked outside the lock (the walk may run rayon work, and a thread
-        // blocked on the lock could run a stolen job that asks it: see
-        // `global_terms`); scorers built at the same moment may each walk,
-        // with the same result, the first stored is kept.
-        let infos = self.walk_matched_terms(reader, inverted)?;
-        let mut terms = lock();
-        if known(&terms).is_none() {
-            terms.push((id, Arc::new(infos.clone())));
-        }
-        Ok(infos)
+        Ok(walked.infos.clone())
     }
 
     /// [`matched_terms`](Self::matched_terms)'s walk of one segment.
@@ -657,8 +701,9 @@ where
         &self,
         reader: &SegmentReader,
         inverted: &InvertedIndexReader,
-    ) -> io::Result<Vec<TermInfo>> {
+    ) -> io::Result<SegmentTerms> {
         let term_dict = inverted.terms();
+        let wants_keys = self.matched_terms_sink.is_some();
         if let Some(cap) = self.max_expansions {
             let local;
             // this dictionary's place among the walked ones (None: not walked)
@@ -679,15 +724,8 @@ where
                     (&local.0, local.1, Some(0))
                 }
             };
-            if truncated {
-                if let Some(sink) = &self.matched_terms_sink {
-                    sink.mark_truncated();
-                }
-            }
             let mut infos = Vec::with_capacity(kept.len());
-            // the sink's terms, added in one sorted batch (not one tree insert each)
-            let mut sink: Option<Vec<Vec<u8>>> =
-                self.matched_terms_sink.as_ref().map(|_| Vec::with_capacity(kept.len()));
+            let mut keys: Option<Vec<Vec<u8>>> = wants_keys.then(|| Vec::with_capacity(kept.len()));
             for (key, walked) in kept {
                 // the walk's own info when it read this dictionary, else a lookup
                 let info = match (walked, at) {
@@ -699,37 +737,35 @@ where
                 };
                 if let Some(info) = info {
                     infos.push(info);
-                    if let Some(sink) = sink.as_mut() {
-                        sink.push(key.clone());
+                    if let Some(keys) = keys.as_mut() {
+                        keys.push(key.clone());
                     }
                 }
             }
-            if let (Some(store), Some(keys)) = (&self.matched_terms_sink, sink) {
-                let mut batch: BTreeSet<Vec<u8>> = keys.into_iter().collect();
-                store.lock().append(&mut batch);
+            if let Some(keys) = keys.as_mut() {
+                keys.sort_unstable();
+                keys.dedup();
             }
-            return Ok(infos);
+            return Ok(SegmentTerms { infos, keys, truncated });
         }
-        // No cap: the plain stream (keys only when a sink wants them). The
-        // keys go into the sink in one batch after the walk, so scorers
-        // walking at the same time do not wait for each other's walk.
-        if let Some(sink) = &self.matched_terms_sink {
+        // No cap: the plain stream (keys only when a sink wants them, in
+        // dictionary order, i.e. sorted).
+        if wants_keys {
             let mut term_stream = self.automaton_stream_with_keys(term_dict)?;
             let mut infos = Vec::new();
-            let mut keys = BTreeSet::new();
+            let mut keys = Vec::new();
             while term_stream.advance() {
-                keys.insert(term_stream.key().to_vec());
+                keys.push(term_stream.key().to_vec());
                 infos.push(term_stream.value().clone());
             }
-            sink.lock().append(&mut keys);
-            return Ok(infos);
+            return Ok(SegmentTerms { infos, keys: Some(keys), truncated: false });
         }
         let mut term_stream = self.automaton_stream(term_dict)?;
         let mut infos = Vec::new();
         while term_stream.advance() {
             infos.push(term_stream.value().clone());
         }
-        Ok(infos)
+        Ok(SegmentTerms { infos, keys: None, truncated: false })
     }
 
     fn automaton_stream<'a>(
