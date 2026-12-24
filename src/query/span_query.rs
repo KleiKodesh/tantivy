@@ -207,6 +207,17 @@ impl SpanWeight {
 }
 
 impl Weight for SpanWeight {
+    /// The slots' terms as the scorer reads them: in order, up to the
+    /// first slot with none (the scorer stops there too).
+    fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
+        for slot in &self.slots {
+            if slot.match_term_infos(reader)?.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
         match self.span_scorer(reader, boost)? {
             Some(scorer) => Ok(Box::new(scorer)),

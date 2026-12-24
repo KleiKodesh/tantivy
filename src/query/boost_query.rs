@@ -67,6 +67,10 @@ impl BoostWeight {
 }
 
 impl Weight for BoostWeight {
+    fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
+        self.weight.collect_matched_terms(reader)
+    }
+
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
         self.weight.scorer(reader, boost * self.boost)
     }

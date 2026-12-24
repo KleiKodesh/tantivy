@@ -550,6 +550,15 @@ fn remove_and_count_all_and_empty_scorers(
 }
 
 impl<TScoreCombiner: ScoreCombiner + Sync> Weight for BooleanWeight<TScoreCombiner> {
+    fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
+        for (occur, weight) in self.per_occur_weights.iter() {
+            if occur != Occur::MustNot {
+                weight.collect_matched_terms(reader)?;
+            }
+        }
+        Ok(())
+    }
+
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
         let num_docs = reader.num_docs();
         let num_sub_weights: usize = self.per_occur_weights.len();

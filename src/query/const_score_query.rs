@@ -66,6 +66,10 @@ impl ConstWeight {
 }
 
 impl Weight for ConstWeight {
+    fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
+        self.weight.collect_matched_terms(reader)
+    }
+
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
         let inner_scorer = self.weight.scorer(reader, 1.0f32)?;
         Ok(Box::new(ConstScorer::new(inner_scorer, boost * self.score)))

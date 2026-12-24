@@ -106,6 +106,16 @@ pub trait Weight: Send + Sync + 'static {
     /// Returns an [`Explanation`] for the given document.
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> crate::Result<Explanation>;
 
+    /// Fills the [`MatchedTermsSink`](crate::query::MatchedTermsSink)s this
+    /// weight and the weights it holds carry with their matched terms in
+    /// `reader`, as building a scorer does, without opening any postings
+    /// where a weight knows how (an automaton weight walks its dictionary
+    /// only; a boolean weight asks each `Must` and `Should` clause, also
+    /// those its scorer would skip). The default builds the scorer.
+    fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
+        self.scorer(reader, 1.0).map(|_| ())
+    }
+
     /// Returns the number documents within the given [`SegmentReader`].
     fn count(&self, reader: &SegmentReader) -> crate::Result<u32> {
         let mut scorer = self.scorer(reader, 1.0)?;

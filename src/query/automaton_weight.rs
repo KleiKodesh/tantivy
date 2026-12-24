@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tantivy_fst::Automaton;
 
 use super::phrase_prefix_query::prefix_end;
-use crate::index::{InvertedIndexReader, SegmentReader};
+use crate::index::{InvertedIndexReader, SegmentId, SegmentReader};
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::postings::BlockSegmentPostings;
 use crate::postings::TermInfo;
@@ -187,6 +187,12 @@ pub struct AutomatonWeight<A> {
     term_scope: Option<TermScope>,
     // The expansion over `cap_segments`, computed by the first scorer.
     global_terms: OnceLock<Result<GlobalTerms, String>>,
+    // Each segment's matched term infos, computed by its first scorer: the
+    // other scorers of the same segment (a count or a parallel collection
+    // builds one per doc range) take them from here instead of walking the
+    // dictionary again (issue #55 items 27, 34). Lives as long as the
+    // weight, i.e. one search; no state is kept across searches.
+    segment_terms: Mutex<Vec<(SegmentId, Arc<Vec<TermInfo>>)>>,
 }
 
 /// The capped expansion over several segments.
@@ -219,6 +225,7 @@ where
             cap_segments: None,
             term_scope: None,
             global_terms: OnceLock::new(),
+            segment_terms: Mutex::new(Vec::new()),
         }
     }
 
@@ -240,6 +247,7 @@ where
             cap_segments: None,
             term_scope: None,
             global_terms: OnceLock::new(),
+            segment_terms: Mutex::new(Vec::new()),
         }
     }
 
@@ -355,14 +363,30 @@ where
         for walk in walks.iter_mut() {
             pending.push(walk.next_level()?);
         }
+        // A walk whose level was taken reads its next level only when the
+        // loop needs it (issue #55 item 33): the level after the one that
+        // fills the cap is never read (only searched for one more match
+        // when the truncation flag is asked for).
+        let mut stale = vec![false; walks.len()];
+        macro_rules! refill {
+            () => {
+                for ((slot, walk), stale) in pending.iter_mut().zip(walks.iter_mut()).zip(stale.iter_mut()) {
+                    if *stale {
+                        *slot = walk.next_level()?;
+                        *stale = false;
+                    }
+                }
+            };
+        }
         let mut kept: Vec<StrippedGroup> = Vec::new();
         let mut truncated = false;
         while kept.len() < cap {
+            refill!();
             let Some(length) = pending.iter().flatten().map(|(len, _)| *len).min() else {
                 break;
             };
             let mut level = Vec::new();
-            for (at, (slot, walk)) in pending.iter_mut().zip(walks.iter_mut()).enumerate() {
+            for (at, (slot, stale)) in pending.iter_mut().zip(stale.iter_mut()).enumerate() {
                 if slot.as_ref().is_some_and(|(len, _)| *len == length) {
                     let (_, terms) = slot.take().expect("checked above");
                     for (key, info) in terms {
@@ -370,7 +394,7 @@ where
                             level.push((key, info, at as u32));
                         }
                     }
-                    *slot = walk.next_level()?;
+                    *stale = true;
                 }
             }
             let mut groups = group_by_stripped(level, self.zero_width);
@@ -392,10 +416,11 @@ where
             if scopes.is_some() {
                 // one more matching term inside the scope (the levels left, in turn)
                 'more: loop {
+                    refill!();
                     let Some(length) = pending.iter().flatten().map(|(len, _)| *len).min() else {
                         break;
                     };
-                    for (at, (slot, walk)) in pending.iter_mut().zip(walks.iter_mut()).enumerate() {
+                    for (at, (slot, stale)) in pending.iter_mut().zip(stale.iter_mut()).enumerate() {
                         if slot.as_ref().is_some_and(|(len, _)| *len == length) {
                             let (_, terms) = slot.take().expect("checked above");
                             for (_, info) in terms {
@@ -404,11 +429,13 @@ where
                                     break 'more;
                                 }
                             }
-                            *slot = walk.next_level()?;
+                            *stale = true;
                         }
                     }
                 }
             } else {
+                // a level still held, or a walk with one more match (a
+                // depth-first search from its frontier, its next level unread)
                 truncated = pending.iter().any(Option::is_some);
                 for walk in walks.iter_mut() {
                     truncated = truncated || walk.has_more()?;
@@ -448,6 +475,16 @@ where
             }
         }
         let mut slots: Vec<(u32, usize, StrippedGroup)> = by_form.into_values().collect();
+        // A slot's rank (its best term's) only orders a cut: read only when
+        // the slots overflow the cap (issue #55 item 28). Within the cap
+        // every slot is kept, whatever the order.
+        if slots.len() > cap {
+            if let Some(rank) = &self.expansion_rank {
+                for slot in &mut slots {
+                    slot.0 = slot.2.terms.iter().map(|t| rank(t)).min().unwrap_or(0);
+                }
+            }
+        }
         if slots.len() > cap && cap > 0 {
             // The slots ranked (rank, length) like the last kept one are cut by their doc
             // counts: there a slot of several terms counts each doc once.
@@ -588,8 +625,35 @@ where
     }
 
     /// Every term the automaton matches in `reader`'s dictionary
-    /// (`inverted`), capped and reported to the sink as configured.
+    /// (`inverted`), capped and reported to the sink as configured: walked
+    /// by the segment's first scorer, the same infos for its other scorers.
     fn matched_terms(
+        &self,
+        reader: &SegmentReader,
+        inverted: &InvertedIndexReader,
+    ) -> io::Result<Vec<TermInfo>> {
+        let id = reader.segment_id();
+        let known = |terms: &[(SegmentId, Arc<Vec<TermInfo>>)]| {
+            terms.iter().find(|(s, _)| *s == id).map(|(_, t)| t.clone())
+        };
+        let lock = || self.segment_terms.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(infos) = known(&lock()) {
+            return Ok((*infos).clone());
+        }
+        // Walked outside the lock (the walk may run rayon work, and a thread
+        // blocked on the lock could run a stolen job that asks it: see
+        // `global_terms`); scorers built at the same moment may each walk,
+        // with the same result, the first stored is kept.
+        let infos = self.walk_matched_terms(reader, inverted)?;
+        let mut terms = lock();
+        if known(&terms).is_none() {
+            terms.push((id, Arc::new(infos.clone())));
+        }
+        Ok(infos)
+    }
+
+    /// [`matched_terms`](Self::matched_terms)'s walk of one segment.
+    fn walk_matched_terms(
         &self,
         reader: &SegmentReader,
         inverted: &InvertedIndexReader,
@@ -646,15 +710,18 @@ where
             }
             return Ok(infos);
         }
-        // No cap: the plain stream (keys only when a sink wants them).
+        // No cap: the plain stream (keys only when a sink wants them). The
+        // keys go into the sink in one batch after the walk, so scorers
+        // walking at the same time do not wait for each other's walk.
         if let Some(sink) = &self.matched_terms_sink {
             let mut term_stream = self.automaton_stream_with_keys(term_dict)?;
             let mut infos = Vec::new();
-            let mut guard = sink.lock();
+            let mut keys = BTreeSet::new();
             while term_stream.advance() {
-                guard.insert(term_stream.key().to_vec());
+                keys.insert(term_stream.key().to_vec());
                 infos.push(term_stream.value().clone());
             }
+            sink.lock().append(&mut keys);
             return Ok(infos);
         }
         let mut term_stream = self.automaton_stream(term_dict)?;
@@ -778,7 +845,8 @@ where
                 }
             }
             let key = stream.key();
-            let rank = self.expansion_rank.as_ref().map(|r| r(key)).unwrap_or(0);
+            // the rank is read only when the cap overflows (`cap_full_walk`)
+            let rank = 0;
             self.zero_width.strip_into(key, &mut form);
             // a form seen before is found by its bytes (no copy per term)
             if let Some(slot) = by_form.get_mut(form.as_slice()) {
@@ -833,6 +901,12 @@ where
     A: Automaton + Send + Sync + 'static,
     A::State: Clone,
 {
+    fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
+        let inverted_index = reader.inverted_index(self.field)?;
+        self.matched_terms(reader, &inverted_index)?;
+        Ok(())
+    }
+
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
         let inverted_index = reader.inverted_index(self.field)?;
         let infos = self.matched_terms(reader, &inverted_index)?;
