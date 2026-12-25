@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
+use std::time::Duration;
 
 use crate::TantivyError;
 
@@ -64,6 +65,23 @@ impl<T> FutureResult<T> {
     }
 }
 
+impl<T> FutureResult<T> {
+    /// [`wait`](Self::wait) for at most `timeout`: gives the handle back when the result is
+    /// not there yet.
+    pub fn wait_timeout(self, timeout: Duration) -> Result<crate::Result<T>, FutureResult<T>> {
+        let received = match &self.inner {
+            Inner::FailedBeforeStart(_) => return Ok(self.wait()),
+            Inner::InProgress { receiver, .. } => receiver.recv_timeout(timeout),
+        };
+        match received {
+            Ok(result) => Ok(result),
+            Err(oneshot::RecvTimeoutError::Timeout) => Err(self),
+            // the task ended without an answer: `wait` has the message
+            Err(oneshot::RecvTimeoutError::Disconnected) => Ok(self.wait()),
+        }
+    }
+}
+
 impl<T> Future for FutureResult<T> {
     type Output = crate::Result<T>;
 
@@ -92,6 +110,8 @@ impl<T> Future for FutureResult<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use futures::executor::block_on;
 
     use super::FutureResult;
@@ -102,6 +122,30 @@ mod tests {
         let scheduled_result: FutureResult<()> = FutureResult::from(TantivyError::Poisoned);
         let res = block_on(scheduled_result);
         assert!(matches!(res, Err(TantivyError::Poisoned)));
+    }
+
+    #[test]
+    fn test_wait_timeout_gives_the_handle_back() {
+        let (scheduled_result, tx): (FutureResult<u32>, _) = FutureResult::create("failed");
+        let Err(scheduled_result) = scheduled_result.wait_timeout(Duration::from_millis(1)) else {
+            panic!("no result was sent");
+        };
+        tx.send(Ok(7)).unwrap();
+        assert!(matches!(
+            scheduled_result.wait_timeout(Duration::from_millis(1)),
+            Ok(Ok(7))
+        ));
+        let (scheduled_result, tx): (FutureResult<u32>, _) = FutureResult::create("failed");
+        drop(tx);
+        assert!(matches!(
+            scheduled_result.wait_timeout(Duration::from_millis(1)),
+            Ok(Err(TantivyError::SystemError(_)))
+        ));
+        let failed: FutureResult<u32> = FutureResult::from(TantivyError::Poisoned);
+        assert!(matches!(
+            failed.wait_timeout(Duration::from_millis(1)),
+            Ok(Err(TantivyError::Poisoned))
+        ));
     }
 
     #[test]

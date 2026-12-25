@@ -87,7 +87,7 @@ impl SegmentPlugin for InvertedIndexPlugin {
             &mut serializer,
             fieldnorm_readers,
             ctx.doc_id_mapping,
-            ctx.reorder,
+            ctx.control,
         )?;
         serializer.close()?;
         Ok(())
@@ -762,11 +762,11 @@ fn write_postings_merge(
     serializer: &mut InvertedIndexSerializer,
     fieldnorm_readers: FieldNormReaders,
     doc_id_mapping: &SegmentDocIdMapping,
-    reorder: Option<&ReorderControl>,
+    control: Option<&ReorderControl>,
 ) -> crate::Result<()> {
-    // progress of a reordering merge: terms of all indexed fields (an upper bound when
+    // progress of a merge with a control: terms of all indexed fields (an upper bound when
     // segments share terms)
-    let mut progress = reorder.map(|control| {
+    let mut progress = control.map(|control| {
         let mut total = 0u64;
         for (field, field_entry) in schema.fields() {
             if field_entry.is_indexed() {
@@ -811,7 +811,7 @@ const REORDER_WINDOW_DOCS: u64 = 1 << 18;
 #[cfg(test)]
 const REORDER_WINDOW_DOCS: u64 = 64;
 
-/// Cancellation checks and progress reports of a reordering merge, every few terms.
+/// Cancellation checks and progress reports of a merge with a control, every few terms.
 struct TermProgress<'a> {
     control: &'a ReorderControl,
     done: u64,

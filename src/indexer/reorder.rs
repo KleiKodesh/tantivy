@@ -1,11 +1,12 @@
 //! Reordering merge: merge segments into one segment in a doc order the caller chooses.
 //!
-//! [`IndexWriter::merge_reordered`](crate::IndexWriter::merge_reordered) writes the merged
-//! segment in the order a [`ReorderPlan`] gives (any permutation of the alive docs, not
+//! [`IndexWriter::merge_with`](crate::IndexWriter::merge_with) writes the merged segment in
+//! the order a [`ReorderPlan`] gives (any permutation of the alive docs, not
 //! only the order of the index's sort field), and can replace the values of numeric fast
 //! fields on the way (e.g. renumber the sort field so that the new order is sorted by it).
 //! The merge publishes like any merge: the new segment replaces the merged ones atomically
-//! when it is complete; a cancelled or failed merge leaves the index as it was.
+//! when it is complete; a cancelled or failed merge leaves the index as it was. Without a
+//! plan it is a plain merge that a [`ReorderControl`] can cancel.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -34,22 +35,23 @@ pub type FastFieldValueFn = Box<dyn Fn(DocAddress) -> u64 + Send + Sync>;
 pub type ReorderPlanFn =
     Box<dyn FnOnce(&[SegmentReader]) -> crate::Result<ReorderPlan> + Send + 'static>;
 
-/// What a reordering merge is doing (see [`ReorderControl::on_progress`]).
+/// What a merge with a control is doing (see [`ReorderControl::on_progress`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReorderStage {
-    /// The plan function is running.
+    /// The plan function is running (a reordering merge only).
     Plan,
     /// Postings: `done` of `total` terms (over all indexed fields).
     Postings,
-    /// Doc store.
+    /// Doc store (a reordering merge only).
     Store,
-    /// Fast fields.
+    /// Fast fields (a reordering merge only).
     FastFields,
 }
 
 type ProgressFn = dyn Fn(ReorderStage, u64, u64) + Send + Sync;
 
-/// Cancellation and progress of a reordering merge. Cheap to clone; shared with the
+/// Cancellation and progress of a merge
+/// ([`IndexWriter::merge_with`](crate::IndexWriter::merge_with)). Cheap to clone; shared with the
 /// merge thread.
 #[derive(Clone, Default)]
 pub struct ReorderControl {
@@ -93,7 +95,7 @@ impl ReorderControl {
     pub(crate) fn check(&self) -> crate::Result<()> {
         if self.is_cancelled() {
             return Err(crate::TantivyError::InvalidArgument(
-                "reordering merge cancelled".to_string(),
+                "merge cancelled".to_string(),
             ));
         }
         Ok(())
@@ -106,9 +108,11 @@ impl ReorderControl {
     }
 }
 
-/// A reordering merge request, carried to the merge thread.
-pub(crate) struct Reorder {
-    pub plan: ReorderPlanFn,
+/// What [`IndexWriter::merge_with`](crate::IndexWriter::merge_with) asks, carried to the
+/// merge thread.
+pub(crate) struct ControlledMerge {
+    /// The new doc order; `None` = the order of a plain merge.
+    pub plan: Option<ReorderPlanFn>,
     pub control: ReorderControl,
 }
 
@@ -215,12 +219,12 @@ mod tests {
 
     fn merge(
         index: &Index,
-        plan: super::ReorderPlanFn,
+        plan: Option<super::ReorderPlanFn>,
         control: ReorderControl,
     ) -> crate::Result<()> {
         let mut writer: IndexWriter = index.writer_for_tests().unwrap();
         let ids = index.searchable_segment_ids().unwrap();
-        let res = writer.merge_reordered(&ids, plan, control).wait();
+        let res = writer.merge_with(&ids, plan, control, true).wait();
         writer.wait_merging_threads().unwrap();
         res.map(|_| ())
     }
@@ -282,7 +286,7 @@ mod tests {
                 seen.fetch_add(1, Ordering::Relaxed);
             }
         });
-        merge(&index, reverse_plan(true), control).unwrap();
+        merge(&index, Some(reverse_plan(true)), control).unwrap();
         check_reversed(&index, 5000, true);
         assert_eq!(progress.load(Ordering::Relaxed), 1);
     }
@@ -290,14 +294,14 @@ mod tests {
     #[test]
     fn reordered_merge_without_sort_field_keeps_fast_values() {
         let index = index(false, 300);
-        merge(&index, reverse_plan(false), ReorderControl::new()).unwrap();
+        merge(&index, Some(reverse_plan(false)), ReorderControl::new()).unwrap();
         check_reversed(&index, 300, false);
     }
 
     #[test]
     fn reordered_merge_refuses_an_order_against_the_sort_field() {
         let index = index(true, 300);
-        assert!(merge(&index, reverse_plan(false), ReorderControl::new()).is_err());
+        assert!(merge(&index, Some(reverse_plan(false)), ReorderControl::new()).is_err());
         assert_eq!(index.searchable_segment_ids().unwrap().len(), 2);
     }
 
@@ -310,7 +314,7 @@ mod tests {
                 fast_field_values: Vec::new(),
             })
         });
-        assert!(merge(&index, plan, ReorderControl::new()).is_err());
+        assert!(merge(&index, Some(plan), ReorderControl::new()).is_err());
         assert_eq!(index.searchable_segment_ids().unwrap().len(), 2);
     }
 
@@ -327,10 +331,74 @@ mod tests {
             }
         });
         let observer = control.clone();
-        assert!(merge(&index, reverse_plan(true), control).is_err());
+        assert!(merge(&index, Some(reverse_plan(true)), control).is_err());
         assert!(observer.is_cancelled());
         assert_eq!(index.searchable_segment_ids().unwrap(), before);
         let reader = index.reader().unwrap();
         assert_eq!(reader.searcher().num_docs(), 19_999);
+    }
+
+    /// A plain merge stops at the check the control's count reaches, in the middle of the
+    /// postings and (the last one) after them: the segments, the hits and, after a garbage
+    /// collection, the files are as before, and the next merge completes.
+    #[test]
+    fn cancelled_plain_merge_changes_nothing() {
+        let index = terms_index(20_000);
+        let files = || {
+            let writer: IndexWriter = index.writer_for_tests().unwrap();
+            writer.garbage_collect_files().wait().unwrap();
+            let mut files: Vec<_> = index.directory().list_managed_files().into_iter().collect();
+            files.sort();
+            files
+        };
+        let before = index.searchable_segment_ids().unwrap();
+        assert_eq!(before.len(), 2);
+        let files_before = files();
+        // the reports of a whole merge, on a copy
+        let reports = Arc::new(AtomicU64::new(0));
+        let counted = reports.clone();
+        let control = ReorderControl::new().on_progress(move |stage, _, _| {
+            assert_eq!(stage, ReorderStage::Postings);
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        merge(&terms_index(20_000), None, control).unwrap();
+        let reports = reports.load(Ordering::Relaxed);
+        assert!(reports > 2, "{reports} reports");
+        for stop_at in 1..=reports {
+            let control = ReorderControl::new();
+            let (cancel, seen) = (control.clone(), Arc::new(AtomicU64::new(0)));
+            let count = seen.clone();
+            let control = control.on_progress(move |_, _, _| {
+                if count.fetch_add(1, Ordering::Relaxed) + 1 == stop_at {
+                    cancel.cancel();
+                }
+            });
+            assert!(merge(&index, None, control).is_err());
+            assert_eq!(seen.load(Ordering::Relaxed), stop_at, "it went on");
+            assert_eq!(index.searchable_segment_ids().unwrap(), before);
+            assert_eq!(files(), files_before);
+            let searcher = index.reader().unwrap().searcher();
+            assert_eq!(searcher.num_docs(), 20_000);
+        }
+        merge(&index, None, ReorderControl::new()).unwrap();
+        assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
+        assert_eq!(index.reader().unwrap().searcher().num_docs(), 20_000);
+    }
+
+    /// Two segments of `n` docs in all, each doc a term of its own.
+    fn terms_index(n: u64) -> Index {
+        let mut schema = Schema::builder();
+        let text = schema.add_text_field("text", crate::schema::TEXT | STORED);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer: IndexWriter = index.writer_for_tests().unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for i in 0..n {
+            writer.add_document(doc!(text => format!("w{i}"))).unwrap();
+            if i == n / 2 {
+                writer.commit().unwrap();
+            }
+        }
+        writer.commit().unwrap();
+        index
     }
 }

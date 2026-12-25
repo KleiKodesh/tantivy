@@ -20,7 +20,7 @@ use crate::indexer::delete_queue::DeleteCursor;
 use crate::indexer::index_writer::advance_deletes;
 use crate::indexer::merge_operation::MergeOperationInventory;
 use crate::indexer::merger::IndexMerger;
-use crate::indexer::reorder::Reorder;
+use crate::indexer::reorder::ControlledMerge;
 use crate::indexer::segment_manager::SegmentsStatus;
 use crate::indexer::stamper::Stamper;
 use crate::indexer::{
@@ -87,7 +87,7 @@ fn merge(
     index: &Index,
     mut segment_entries: Vec<SegmentEntry>,
     target_opstamp: Opstamp,
-    reorder: Option<Reorder>,
+    controlled: Option<ControlledMerge>,
 ) -> crate::Result<Option<SegmentEntry>> {
     let num_docs = segment_entries
         .iter()
@@ -118,11 +118,16 @@ fn merge(
         IndexMerger::open(index.schema(), index.settings().clone(), &segments[..])?;
 
     // ... we just serialize this index merger in our new segment to merge the segments.
-    let num_docs = match reorder {
-        Some(Reorder { plan, control }) => {
-            merger.write_reordered(&merged_segment, plan, &control)?
-        }
-        None => merger.write(&merged_segment)?,
+    let num_docs = match controlled {
+        Some(ControlledMerge {
+            plan: Some(plan),
+            control,
+        }) => merger.write_reordered(&merged_segment, plan, &control)?,
+        Some(ControlledMerge {
+            plan: None,
+            control,
+        }) => merger.write(&merged_segment, Some(&control))?,
+        None => merger.write(&merged_segment, None)?,
     };
 
     let merged_segment_id = merged_segment.id();
@@ -249,7 +254,7 @@ pub fn merge_filtered_segments<T: Into<Box<dyn Directory>>>(
 
     let merged_segment = merged_index.new_segment();
     let merged_segment_id = merged_segment.id();
-    let num_docs = merger.write(&merged_segment)?;
+    let num_docs = merger.write(&merged_segment, None)?;
 
     let segment_meta = merged_index.new_segment_meta(merged_segment_id, num_docs);
 
@@ -533,7 +538,7 @@ impl SegmentUpdater {
         self.start_merge_with(merge_operation, false, None, false)
     }
 
-    // `start_merge`, writing the merged segment in the order of `reorder` when given.
+    // `start_merge`, with the control and the doc order of `controlled` when given.
     // `background`: the merge runs in the OS background mode when the writer has
     // `low_priority_threads`.
     // `policy`: the merge policy started it and nobody waits for the returned future: a failure
@@ -542,7 +547,7 @@ impl SegmentUpdater {
         &self,
         merge_operation: MergeOperation,
         background: bool,
-        reorder: Option<Reorder>,
+        controlled: Option<ControlledMerge>,
         policy: bool,
     ) -> FutureResult<Option<SegmentMeta>> {
         let background = background && self.low_priority_threads;
@@ -569,8 +574,8 @@ impl SegmentUpdater {
 
         let (scheduled_result, merging_future_send) =
             FutureResult::create("Merge operation failed.");
-        // a reordering merge fails on purpose when cancelled (tests cover it)
-        let reordered = reorder.is_some();
+        // a merge with a control fails on purpose when cancelled (tests cover it)
+        let cancellable = controlled.is_some();
 
         self.merge_thread_pool.spawn(move || {
             let _background = background.then(super::BackgroundPriority::enter);
@@ -590,7 +595,7 @@ impl SegmentUpdater {
                     &segment_updater.index,
                     segment_entries,
                     merge_operation.target_opstamp(),
-                    reorder,
+                    controlled,
                 )
             }));
             let merge_res = match merge_panic_res {
@@ -629,7 +634,7 @@ impl SegmentUpdater {
                         merge_error
                     );
                     record_failure(&merge_error);
-                    if cfg!(test) && !reordered {
+                    if cfg!(test) && !cancellable {
                         panic!("{merge_error:?}");
                     }
                     let _send_result = merging_future_send.send(Err(merge_error));

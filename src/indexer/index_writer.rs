@@ -18,7 +18,7 @@ use crate::indexer::delete_queue::{DeleteCursor, DeleteQueue};
 use crate::indexer::doc_opstamp_mapping::DocToOpstampMapping;
 use crate::indexer::index_writer_status::IndexWriterStatus;
 use crate::indexer::operation::DeleteOperation;
-use crate::indexer::reorder::{Reorder, ReorderControl, ReorderPlanFn};
+use crate::indexer::reorder::{ControlledMerge, ReorderControl, ReorderPlanFn};
 use crate::indexer::stamper::Stamper;
 use crate::indexer::{MergePolicy, SegmentEntry, SegmentWriter};
 use crate::query::{EnableScoring, Query, TermQuery};
@@ -621,34 +621,39 @@ impl<D: Document> IndexWriter<D> {
         segment_updater.start_merge(merge_operation)
     }
 
-    /// Merges the given segments into one segment whose docs are in the order `plan`
-    /// returns, instead of the order of the index's sort field (or the segments' order).
+    /// [`merge`](Self::merge) with a `control` that cancels it (the merge then fails and
+    /// changes nothing) and reports its progress, and an optional new doc order.
     ///
-    /// `plan` runs on the merge thread with the readers of the merged segments (alive docs
-    /// only) and returns every alive doc once, in the new order, and optionally new values
-    /// for `u64` fast fields (each a function of the doc's old address, see
-    /// `ReorderPlan::fast_field_values`). When the index has a sort field, the new
+    /// The control is checked every 4096 terms of the postings, every 65,536 docs (or stacked
+    /// segment) of the doc store, and before each part of the merged segment. `background`: the merge runs at
+    /// background priority when the writer was created with `low_priority_threads`; otherwise
+    /// at normal priority, as [`merge`](Self::merge).
+    ///
+    /// With a `plan`, the merged segment's docs are in the order it returns, instead of the
+    /// order of the index's sort field (or the segments' order). `plan` runs on the merge
+    /// thread with the readers of the merged segments (alive docs only) and returns every
+    /// alive doc once, in the new order, and optionally new values for `u64` fast fields
+    /// (each a function of the doc's old address, see `ReorderPlan::fast_field_values`). When the index has a sort field, the new
     /// order must be sorted by it (replace its values in the plan to renumber it);
     /// otherwise the merge fails. The merge publishes like [`merge`](Self::merge): the
-    /// merged segments stay until the new one is complete. `control` cancels the merge (it
-    /// then fails and changes nothing) and reports its progress. It runs at background
-    /// priority when the writer was created with `low_priority_threads`.
+    /// merged segments stay until the new one is complete.
     ///
     /// A big term's postings are reordered in windows of new doc ids (262,144 docs each),
     /// read once per window, so the merge needs about what a regular merge needs plus one
     /// window's postings and positions.
-    pub fn merge_reordered(
+    pub fn merge_with(
         &mut self,
         segment_ids: &[SegmentId],
-        plan: ReorderPlanFn,
+        plan: Option<ReorderPlanFn>,
         control: ReorderControl,
+        background: bool,
     ) -> FutureResult<Option<SegmentMeta>> {
         let merge_operation = self.segment_updater.make_merge_operation(segment_ids);
         let segment_updater = self.segment_updater.clone();
         segment_updater.start_merge_with(
             merge_operation,
-            true,
-            Some(Reorder { plan, control }),
+            background,
+            Some(ControlledMerge { plan, control }),
             false,
         )
     }

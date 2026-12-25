@@ -20,7 +20,7 @@ pub enum MappingType {
     /// Documents are reordered instead of preserving source segment order.
     Shuffled,
     /// Documents are in an arbitrary order chosen by the caller
-    /// ([`IndexWriter::merge_reordered`](crate::IndexWriter::merge_reordered)): unlike
+    /// ([`IndexWriter::merge_with`](crate::IndexWriter::merge_with)): unlike
     /// `Shuffled`, the new doc ids of one source segment need not increase with its old ones.
     Reordered,
 }

@@ -11,7 +11,7 @@ use measure_time::debug_time;
 use crate::directory::Directory;
 use crate::index::{SegmentComponent, SegmentReader};
 use crate::indexer::doc_id_mapping::{DocIdMapping, MappingType};
-use crate::indexer::reorder::ReorderStage;
+use crate::indexer::reorder::{ReorderControl, ReorderStage};
 use crate::plugin::{PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin};
 use crate::schema::document::Document;
 use crate::schema::Schema;
@@ -56,7 +56,7 @@ impl SegmentPlugin for StorePlugin {
             let total = ctx.doc_id_mapping.new_doc_id_to_old_doc_addr.len() as u64;
             for (done, old_doc_addr) in ctx.doc_id_mapping.iter_old_doc_addrs().enumerate() {
                 if done % 65_536 == 0 {
-                    if let Some(control) = ctx.reorder {
+                    if let Some(control) = ctx.control {
                         control.check()?;
                         control.report(ReorderStage::Store, done as u64, total);
                     }
@@ -65,7 +65,7 @@ impl SegmentPlugin for StorePlugin {
                     .get_document_bytes(old_doc_addr.doc_id)?;
                 store_writer.store_bytes(&doc_bytes)?;
             }
-            if let Some(control) = ctx.reorder {
+            if let Some(control) = ctx.control {
                 control.report(ReorderStage::Store, total, total);
             }
         } else if !ctx.doc_id_mapping.is_trivial() {
@@ -83,7 +83,8 @@ impl SegmentPlugin for StorePlugin {
                 .map(|(i, store)| store.iter_raw(ctx.readers[i].alive_bitset()))
                 .collect();
 
-            for old_doc_addr in ctx.doc_id_mapping.iter_old_doc_addrs() {
+            for (done, old_doc_addr) in ctx.doc_id_mapping.iter_old_doc_addrs().enumerate() {
+                check_block(ctx.control, done)?;
                 let doc_bytes_it = &mut document_iterators[old_doc_addr.segment_ord as usize];
                 if let Some(doc_bytes_res) = doc_bytes_it.next() {
                     let doc_bytes = doc_bytes_res?;
@@ -99,6 +100,9 @@ impl SegmentPlugin for StorePlugin {
         } else {
             debug!("trivial-doc-id-mapping");
             for reader in ctx.readers {
+                if let Some(control) = ctx.control {
+                    control.check()?;
+                }
                 let store_reader = reader.get_store_reader(1)?;
                 if reader.has_deletes()
                     // If there is not enough data in the store, we avoid stacking in order to
@@ -107,7 +111,10 @@ impl SegmentPlugin for StorePlugin {
                     || store_reader.block_checkpoints().take(7).count() < 6
                     || store_reader.decompressor() != store_writer.compressor().into()
                 {
-                    for doc_bytes_res in store_reader.iter_raw(reader.alive_bitset()) {
+                    for (done, doc_bytes_res) in
+                        store_reader.iter_raw(reader.alive_bitset()).enumerate()
+                    {
+                        check_block(ctx.control, done)?;
                         let doc_bytes = doc_bytes_res?;
                         store_writer.store_bytes(&doc_bytes)?;
                     }
@@ -129,6 +136,14 @@ impl SegmentPlugin for StorePlugin {
             STORE.to_string(),
             ComponentSpaceUsage::Store(store.space_usage()),
         )]))
+    }
+}
+
+/// Checks a merge's control once per 65,536 docs written.
+fn check_block(control: Option<&ReorderControl>, done: usize) -> crate::Result<()> {
+    match control {
+        Some(control) if done % 65_536 == 0 => control.check(),
+        _ => Ok(()),
     }
 }
 

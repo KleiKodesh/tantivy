@@ -505,11 +505,16 @@ impl IndexMerger {
     /// Writes the merged segment into `target_segment`.
     ///
     /// Each plugin's [`SegmentPlugin::merge`] opens and closes its own serializers,
-    /// so the merge path drives no incremental plugin writers.
+    /// so the merge path drives no incremental plugin writers. `control` cancels the merge:
+    /// it is checked before each plugin, and by the plugins that take long.
     ///
     /// # Returns
     /// The number of documents in the resulting segment.
-    pub fn write(&self, target_segment: &Segment) -> crate::Result<u32> {
+    pub(crate) fn write(
+        &self,
+        target_segment: &Segment,
+        control: Option<&ReorderControl>,
+    ) -> crate::Result<u32> {
         let doc_id_mapping = if let Some(sort_by_field) = self.index_settings.sort_by_field.as_ref()
         {
             if self.is_disjunct_and_sorted_on_sort_property(sort_by_field)? {
@@ -527,6 +532,9 @@ impl IndexMerger {
             .into_iter()
             .chain(self.custom_plugins.iter().cloned())
         {
+            if let Some(control) = control {
+                control.check()?;
+            }
             debug!("merge-plugin: {:?}", plugin.extensions());
             plugin.merge(PluginMergeContext {
                 readers: &self.readers,
@@ -534,8 +542,12 @@ impl IndexMerger {
                 target_segment,
                 schema: &self.schema,
                 settings: &self.index_settings,
-                reorder: None,
+                control,
             })?;
+        }
+        // a cancel during the last plugin: the segment is not published
+        if let Some(control) = control {
+            control.check()?;
         }
 
         Ok(self.max_doc)
@@ -544,7 +556,7 @@ impl IndexMerger {
 
 impl IndexMerger {
     /// Writes the merged segment in the doc order of a reorder plan (see
-    /// [`IndexWriter::merge_reordered`](crate::IndexWriter::merge_reordered)).
+    /// [`IndexWriter::merge_with`](crate::IndexWriter::merge_with)).
     pub(crate) fn write_reordered(
         &self,
         target_segment: &Segment,
@@ -582,7 +594,7 @@ impl IndexMerger {
                 target_segment,
                 schema: &self.schema,
                 settings: &self.index_settings,
-                reorder: Some(control),
+                control: Some(control),
             };
             if is_fast && !fast_field_values.is_empty() {
                 // the replaced columns are computed doc by doc while they are written
