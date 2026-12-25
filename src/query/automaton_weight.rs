@@ -186,7 +186,7 @@ pub struct AutomatonWeight<A> {
     // the terms with a document in the scope.
     term_scope: Option<TermScope>,
     // The expansion over `cap_segments`, computed by the first scorer.
-    global_terms: OnceLock<Result<GlobalTerms, String>>,
+    global_terms: OnceLock<crate::Result<GlobalTerms>>,
     // Each segment's matched term infos, computed by its first scorer: the
     // other scorers of the same segment (a count or a parallel collection
     // builds one per doc range) take them from here instead of walking the
@@ -658,20 +658,14 @@ where
         // same terms; the first stored is kept. A caller that fans scorers
         // out builds one first so the walk runs once.
         if self.global_terms.get().is_none() {
-            let computed = (|| -> Result<GlobalTerms, String> {
+            let computed = (|| -> crate::Result<GlobalTerms> {
                 let mut indexes = Vec::with_capacity(segments.len());
                 for reader in segments {
-                    indexes.push(
-                        reader
-                            .inverted_index(self.field)
-                            .map_err(|err| err.to_string())?,
-                    );
+                    indexes.push(reader.inverted_index(self.field)?);
                 }
                 let refs: Vec<&InvertedIndexReader> = indexes.iter().map(|i| &**i).collect();
-                let scopes = self.scopes_of(segments).map_err(|err| err.to_string())?;
-                let (terms, truncated) = self
-                    .capped_terms(&refs, cap, scopes.as_ref())
-                    .map_err(|err| err.to_string())?;
+                let scopes = self.scopes_of(segments)?;
+                let (terms, truncated) = self.capped_terms(&refs, cap, scopes.as_ref())?;
                 Ok(GlobalTerms { terms, truncated })
             })();
             let _ = self.global_terms.set(computed);
@@ -680,7 +674,7 @@ where
             .get()
             .expect("stored above")
             .as_ref()
-            .map_err(|err| io::Error::other(err.clone()))
+            .map_err(|err| err.clone().into_io())
     }
 
     /// Every term the automaton matches in `reader`'s dictionary
@@ -761,7 +755,7 @@ where
                 None => {
                     let scopes = self
                         .scopes_of(std::slice::from_ref(reader))
-                        .map_err(io::Error::other)?;
+                        .map_err(crate::TantivyError::into_io)?;
                     local = self.capped_terms(&[inverted], cap, scopes.as_ref())?;
                     (&local.0, local.1, Some(0))
                 }
@@ -1814,10 +1808,10 @@ fn short_list_bits(parts: &[Vec<DocId>], max_doc: DocId) -> Vec<u64> {
     bits
 }
 
-/// Whether `info`'s posting list is shorter than one compression block (see
+/// Whether a posting list of `doc_freq` docs is shorter than one compression block (see
 /// [`WindowedTermUnion`]).
-pub(crate) fn is_short_list(info: &TermInfo) -> bool {
-    (info.doc_freq as usize) < COMPRESSION_BLOCK_SIZE
+pub(crate) fn is_short_list(doc_freq: u32) -> bool {
+    (doc_freq as usize) < COMPRESSION_BLOCK_SIZE
 }
 
 /// Docs in one window of an [`AutomatonWeight`] scorer's [`WindowedTermUnion`].
@@ -1882,7 +1876,7 @@ impl WindowedTermUnion {
             .fold(0u64, |n, info| n + u64::from(info.doc_freq))
             .min(u64::from(max_doc)) as u32;
         let (short_infos, long_infos): (Vec<&TermInfo>, Vec<&TermInfo>) =
-            infos.iter().partition(|info| is_short_list(info));
+            infos.iter().partition(|info| is_short_list(info.doc_freq));
         let mut postings = Vec::with_capacity(long_infos.len());
         for info in long_infos {
             let list = inverted.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?;

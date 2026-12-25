@@ -55,4 +55,6 @@ pub use self::mmap_directory::MmapDirectory;
 pub type WritePtr = BufWriter<Box<dyn TerminatingWrite + Send + Sync>>;
 
 #[cfg(test)]
+pub(crate) mod failing_directory;
+#[cfg(test)]
 mod tests;

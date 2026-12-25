@@ -132,6 +132,25 @@ pub enum TantivyError {
     UnexpectedPlugin(String),
 }
 
+impl TantivyError {
+    /// This error as an I/O error of the same kind (`Other` when it is not one), for a caller that
+    /// can only return those.
+    pub(crate) fn into_io(self) -> io::Error {
+        let kind = match &self {
+            TantivyError::IoError(io_error)
+            | TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. }) => {
+                io_error.kind()
+            }
+            TantivyError::OpenReadError(OpenReadError::FileDoesNotExist(_)) => {
+                io::ErrorKind::NotFound
+            }
+            TantivyError::DataCorruption(_) => io::ErrorKind::InvalidData,
+            _ => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, self)
+    }
+}
+
 impl From<io::Error> for TantivyError {
     fn from(io_err: io::Error) -> TantivyError {
         TantivyError::IoError(Arc::new(io_err))

@@ -11,7 +11,7 @@ use itertools::Itertools;
 #[cfg(feature = "quickwit")]
 use tantivy_fst::automaton::{AlwaysMatch, Automaton};
 
-use crate::directory::FileSlice;
+use crate::directory::{FileSlice, OwnedBytes};
 use crate::positions::PositionReader;
 use crate::postings::{BlockSegmentPostings, SegmentPostings, TermInfo};
 use crate::schema::{IndexRecordOption, Term, Type};
@@ -61,6 +61,40 @@ pub struct InvertedIndexReader {
     positions_file_slice: FileSlice,
     record_option: IndexRecordOption,
     total_num_tokens: u64,
+}
+
+/// A term's posting list with positions, its bytes read and not decoded.
+#[derive(Clone)]
+pub(crate) struct UndecodedPostings {
+    doc_freq: u32,
+    record_option: IndexRecordOption,
+    postings: OwnedBytes,
+    positions: OwnedBytes,
+}
+
+impl UndecodedPostings {
+    pub(crate) fn doc_freq(&self) -> u32 {
+        self.doc_freq
+    }
+
+    /// The list, on its first doc. An error is damaged bytes: nothing is read.
+    pub(crate) fn decode(&self) -> io::Result<SegmentPostings> {
+        let block_postings = BlockSegmentPostings::from_bytes(
+            self.doc_freq,
+            self.postings.clone(),
+            self.record_option,
+            self.record_option,
+        )?;
+        let position_reader = self
+            .record_option
+            .has_positions()
+            .then(|| PositionReader::open(self.positions.clone()))
+            .transpose()?;
+        Ok(SegmentPostings::from_block_postings(
+            block_postings,
+            position_reader,
+        ))
+    }
 }
 
 /// Object that records the amount of space used by a field in an inverted index.
@@ -272,6 +306,25 @@ impl InvertedIndexReader {
             block_postings,
             position_reader,
         ))
+    }
+
+    /// Reads the bytes of a term's postings and positions, to decode later (on a memory-mapped
+    /// index no page is touched). What can fail to read fails here.
+    pub(crate) fn read_undecoded(&self, term_info: &TermInfo) -> io::Result<UndecodedPostings> {
+        let positions = if self.record_option.has_positions() {
+            self.positions_file_slice
+                .read_bytes_slice(term_info.positions_range.clone())?
+        } else {
+            OwnedBytes::empty()
+        };
+        Ok(UndecodedPostings {
+            doc_freq: term_info.doc_freq,
+            record_option: self.record_option,
+            postings: self
+                .postings_file_slice
+                .read_bytes_slice(term_info.postings_range.clone())?,
+            positions,
+        })
     }
 
     /// Returns the total number of tokens recorded for all documents

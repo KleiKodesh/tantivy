@@ -413,8 +413,7 @@ impl PluginWriter for InvertedIndexPluginWriter {
         // Field norms first: postings serialization reads them back below.
         self.fieldnorms_writer.fill_up_to_max_doc(self.max_doc);
         self.fieldnorms_writer
-            .serialize(self.fieldnorm_serializer, doc_id_map)
-            .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+            .serialize(self.fieldnorm_serializer, doc_id_map)?;
 
         let fieldnorm_data = segment.open_read(SegmentComponent::FieldNorms)?;
         let fieldnorm_readers = FieldNormReaders::open(fieldnorm_data)?;

@@ -17,6 +17,7 @@ pub(crate) use self::index_meta::SegmentMetaInventory;
 pub use self::index_meta::{IndexMeta, IndexSettings, IndexSortByField, Order, SegmentMeta};
 pub use self::inverted_index_plugin::{InvertedIndexPlugin, InvertedIndexPluginWriter};
 pub use self::inverted_index_reader::InvertedIndexReader;
+pub(crate) use self::inverted_index_reader::UndecodedPostings;
 pub use self::segment::Segment;
 pub use self::segment_component::SegmentComponent;
 pub use self::segment_id::SegmentId;

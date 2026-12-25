@@ -441,8 +441,7 @@ impl<D: Document> IndexWriter<D> {
         for join_handle in former_workers_handles {
             join_handle
                 .join()
-                .map_err(|_| error_in_index_worker_thread("Worker thread panicked."))?
-                .map_err(|_| error_in_index_worker_thread("Worker thread failed."))?;
+                .map_err(|_| error_in_index_worker_thread("Worker thread panicked."))??;
         }
 
         let result = self.segment_updater.wait_merging_thread();
@@ -478,13 +477,14 @@ impl<D: Document> IndexWriter<D> {
     fn operation_receiver(&self) -> crate::Result<AddBatchReceiver<D>> {
         self.index_writer_status
             .operation_receiver()
-            .ok_or_else(|| {
-                crate::TantivyError::ErrorInThread(
-                    "The index writer was killed. It can happen if an indexing worker encountered \
-                     an Io error for instance."
-                        .to_string(),
-                )
-            })
+            .ok_or_else(|| self.killed())
+    }
+
+    /// Why the writer takes no more operations: the error of the worker thread that failed.
+    fn killed(&self) -> TantivyError {
+        self.index_writer_status
+            .error()
+            .unwrap_or_else(|| error_in_index_worker_thread("An index writer was killed."))
     }
 
     /// Spawns a new worker thread for indexing.
@@ -528,14 +528,17 @@ impl<D: Document> IndexWriter<D> {
                         return Ok(());
                     }
 
-                    index_documents(
+                    if let Err(error) = index_documents(
                         &mem_budget,
                         index.new_segment(),
                         &mut document_iterator,
                         &segment_updater,
                         delete_cursor.clone(),
                         skip_identity_remap,
-                    )?;
+                    ) {
+                        index_writer_bomb.explode(error.clone());
+                        return Err(error);
+                    }
                 }
             })?;
         self.worker_id += 1;
@@ -936,7 +939,7 @@ impl<D: Document> IndexWriter<D> {
         if self.index_writer_status.is_alive() && self.operation_sender.send(add_ops).is_ok() {
             Ok(())
         } else {
-            Err(error_in_index_worker_thread("An index writer was killed."))
+            Err(self.killed())
         }
     }
 }
@@ -963,6 +966,7 @@ mod tests {
     use super::super::operation::UserOperation;
     use crate::collector::{Count, TopDocs};
     use crate::directory::error::LockError;
+    use crate::directory::failing_directory::FailingDirectory;
     use crate::error::*;
     use crate::indexer::index_writer::MEMORY_BUDGET_NUM_BYTES_MIN;
     use crate::indexer::{IndexWriterOptions, NoMergePolicy};
@@ -985,6 +989,43 @@ mod tests {
                          voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur \
                          sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt \
                          mollit anim id est laborum.";
+
+    /// A write that fails on a worker thread keeps its I/O kind: for the commit that waits for the
+    /// thread, and for whatever is asked of the writer after it.
+    #[test]
+    fn test_worker_io_error_keeps_its_kind() -> crate::Result<()> {
+        use std::io::ErrorKind;
+        let mut schema_builder = schema::Schema::builder();
+        let text = schema_builder.add_text_field("text", TEXT | STORED);
+        let directory = FailingDirectory::default();
+        let index = Index::create(
+            directory.clone(),
+            schema_builder.build(),
+            IndexSettings::default(),
+        )?;
+        let kind_of = |error: TantivyError| match error {
+            TantivyError::IoError(error) => error.kind(),
+            error => panic!("not an I/O error: {error:?}"),
+        };
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        writer.add_document(doc!(text => LOREM))?;
+        *directory.writes.lock().unwrap() = Some(ErrorKind::StorageFull);
+        assert_eq!(kind_of(writer.commit().unwrap_err()), ErrorKind::StorageFull);
+
+        // the thread fails while documents are added (its budget is full)
+        *directory.writes.lock().unwrap() = None;
+        let mut writer: IndexWriter = {
+            drop(writer);
+            index.writer_with_num_threads(1, MEMORY_BUDGET_NUM_BYTES_MIN)?
+        };
+        *directory.writes.lock().unwrap() = Some(ErrorKind::StorageFull);
+        let error = (0..1_000_000)
+            .find_map(|i| writer.add_document(doc!(text => format!("{LOREM} w{i}"))).err())
+            .expect("the worker thread flushes its segment");
+        assert_eq!(kind_of(error), ErrorKind::StorageFull);
+        assert_eq!(kind_of(writer.commit().unwrap_err()), ErrorKind::StorageFull);
+        Ok(())
+    }
 
     #[test]
     fn test_operations_group() {

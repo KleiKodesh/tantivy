@@ -1,9 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::AddBatchReceiver;
 use crate::schema::document::Document;
-use crate::TantivyDocument;
+use crate::{TantivyDocument, TantivyError};
 
 #[derive(Clone)]
 pub(crate) struct IndexWriterStatus<D: Document = TantivyDocument> {
@@ -27,6 +27,15 @@ impl<D: Document> IndexWriterStatus<D> {
         rlock.as_ref().cloned()
     }
 
+    /// The error of the first worker thread that failed, if one did.
+    pub fn error(&self) -> Option<TantivyError> {
+        self.inner
+            .error
+            .lock()
+            .expect("This lock should never be poisoned")
+            .clone()
+    }
+
     /// Create an index writer bomb.
     /// If dropped, the index writer status will be killed.
     pub(crate) fn create_bomb(&self) -> IndexWriterBomb<D> {
@@ -39,6 +48,8 @@ impl<D: Document> IndexWriterStatus<D> {
 struct Inner<D: Document> {
     is_alive: AtomicBool,
     receive_channel: RwLock<Option<AddBatchReceiver<D>>>,
+    /// Why it was killed (`None`: alive, or a worker thread panicked).
+    error: Mutex<Option<TantivyError>>,
 }
 
 impl<D: Document> Inner<D> {
@@ -61,6 +72,7 @@ impl<D: Document> From<AddBatchReceiver<D>> for IndexWriterStatus<D> {
             inner: Arc::new(Inner {
                 is_alive: AtomicBool::new(true),
                 receive_channel: RwLock::new(Some(receiver)),
+                error: Mutex::new(None),
             }),
         }
     }
@@ -80,6 +92,17 @@ impl<D: Document> IndexWriterBomb<D> {
     pub fn defuse(mut self) {
         self.inner = None;
     }
+
+    /// Kills the index writer because of `error`: what its later calls return.
+    pub fn explode(self, error: TantivyError) {
+        if let Some(inner) = &self.inner {
+            inner
+                .error
+                .lock()
+                .expect("This lock should never be poisoned")
+                .get_or_insert(error);
+        }
+    }
 }
 
 impl<D: Document> Drop for IndexWriterBomb<D> {
@@ -97,6 +120,7 @@ mod tests {
     use crossbeam_channel as channel;
 
     use super::IndexWriterStatus;
+    use crate::TantivyError;
 
     #[test]
     fn test_bomb_goes_boom() {
@@ -108,6 +132,24 @@ mod tests {
         mem::drop(bomb);
         // boom!
         assert!(index_writer_status.operation_receiver().is_none());
+        assert!(index_writer_status.error().is_none());
+    }
+
+    #[test]
+    fn test_bomb_tells_the_first_error() {
+        let (_tx, rx) = channel::bounded(10);
+        let index_writer_status: IndexWriterStatus = IndexWriterStatus::from(rx);
+        let (first, second) = (
+            index_writer_status.create_bomb(),
+            index_writer_status.create_bomb(),
+        );
+        first.explode(TantivyError::FieldNotFound("first".into()));
+        second.explode(TantivyError::FieldNotFound("second".into()));
+        assert!(index_writer_status.operation_receiver().is_none());
+        assert!(!index_writer_status.is_alive());
+        assert!(
+            matches!(index_writer_status.error(), Some(TantivyError::FieldNotFound(m)) if m == "first")
+        );
     }
 
     #[test]

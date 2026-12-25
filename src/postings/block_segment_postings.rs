@@ -97,10 +97,24 @@ impl BlockSegmentPostings {
     pub(crate) fn open(
         doc_freq: u32,
         data: FileSlice,
+        record_option: IndexRecordOption,
+        requested_option: IndexRecordOption,
+    ) -> io::Result<BlockSegmentPostings> {
+        Self::from_bytes(
+            doc_freq,
+            data.read_bytes()?,
+            record_option,
+            requested_option,
+        )
+    }
+
+    /// [`open`](Self::open) on the list's bytes, read already.
+    pub(crate) fn from_bytes(
+        doc_freq: u32,
+        bytes: OwnedBytes,
         mut record_option: IndexRecordOption,
         requested_option: IndexRecordOption,
     ) -> io::Result<BlockSegmentPostings> {
-        let bytes = data.read_bytes()?;
         let (skip_data_opt, postings_data) = split_into_skips_and_postings(doc_freq, bytes)?;
         let skip_reader = match skip_data_opt {
             Some(skip_data) => {

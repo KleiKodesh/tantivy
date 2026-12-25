@@ -191,9 +191,7 @@ impl StorePluginWriter {
     /// Serializes and stores a document according to the supplied schema.
     pub fn store<D: Document>(&mut self, document: &D, schema: &Schema) -> crate::Result<()> {
         if let Some(ref mut writer) = self.store_writer {
-            writer
-                .store(document, schema)
-                .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+            writer.store(document, schema)?;
         }
         Ok(())
     }
@@ -201,9 +199,7 @@ impl StorePluginWriter {
     /// Stores an already serialized document.
     pub fn store_bytes(&mut self, serialized_document: &[u8]) -> crate::Result<()> {
         if let Some(ref mut writer) = self.store_writer {
-            writer
-                .store_bytes(serialized_document)
-                .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+            writer.store_bytes(serialized_document)?;
         }
         Ok(())
     }
@@ -222,9 +218,7 @@ impl PluginWriter for StorePluginWriter {
                 debug!("resort-docstore");
                 // Close the temp store writer first
                 if let Some(old_writer) = self.store_writer.take() {
-                    old_writer
-                        .close()
-                        .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+                    old_writer.close()?;
                 }
 
                 // Open the final store writer
@@ -235,8 +229,7 @@ impl PluginWriter for StorePluginWriter {
                     settings.docstore_compression,
                     settings.docstore_blocksize,
                     settings.docstore_compress_dedicated_thread,
-                )
-                .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+                )?;
 
                 // Read from temp store and write in new order
                 let store_read = StoreReader::open(
@@ -246,9 +239,7 @@ impl PluginWriter for StorePluginWriter {
                 )?;
                 for old_doc_id in doc_id_map.iter_old_doc_ids() {
                     let doc_bytes = store_read.get_document_bytes(old_doc_id)?;
-                    store_writer
-                        .store_bytes(&doc_bytes)
-                        .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+                    store_writer.store_bytes(&doc_bytes)?;
                 }
 
                 // Replace the writer with the final store writer
@@ -257,9 +248,7 @@ impl PluginWriter for StorePluginWriter {
         }
         // For non-sorted indexes, data was already written incrementally.
         if let Some(writer) = self.store_writer {
-            writer
-                .close()
-                .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+            writer.close()?;
         }
         Ok(())
     }

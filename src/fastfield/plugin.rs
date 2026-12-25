@@ -44,8 +44,7 @@ impl SegmentPlugin for FastFieldsPlugin {
         segment_reader: &SegmentReader,
     ) -> crate::Result<BTreeMap<String, ComponentSpaceUsage>> {
         let file = segment_reader.open_read(SegmentComponent::FastFields)?;
-        let readers = FastFieldReaders::open(file, segment_reader.schema().clone())
-            .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+        let readers = FastFieldReaders::open(file, segment_reader.schema().clone())?;
         let usage = readers.space_usage()?;
         Ok(BTreeMap::from([(
             FAST_FIELDS.to_string(),
@@ -139,8 +138,7 @@ impl PluginWriter for FastFieldsPluginWriter {
         doc_id_map: Option<&DocIdMapping>,
     ) -> crate::Result<()> {
         self.writer
-            .serialize(&mut self.fast_field_write, doc_id_map)
-            .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+            .serialize(&mut self.fast_field_write, doc_id_map)?;
         self.fast_field_write.terminate()?;
         Ok(())
     }

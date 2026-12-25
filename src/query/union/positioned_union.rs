@@ -7,11 +7,10 @@ use std::sync::Arc;
 
 use super::DocUnion;
 use crate::docset::{DocSet, TERMINATED};
-use crate::index::InvertedIndexReader;
+use crate::index::{InvertedIndexReader, UndecodedPostings};
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::postings::{Postings, SegmentPostings, TermInfo};
 use crate::query::automaton_weight::{is_short_list, WindowedTermUnion};
-use crate::schema::IndexRecordOption;
 use crate::DocId;
 
 /// Bounds of a slot's window ([`slot_window`]): at least a few blocks of a
@@ -30,8 +29,11 @@ const MAX_WINDOW: u32 = 1 << 20;
 ///   opened by the first such doc: only the terms behind it move.
 /// - A term in fewer docs than one block has its docs kept from the first read
 ///   (a broad slot holds thousands of such terms, and an open
-///   [`SegmentPostings`] takes 1,840 bytes); its positions are read when a doc
-///   of it is asked.
+///   [`SegmentPostings`] takes 1,840 bytes); its positions are decoded when a
+///   doc of it is asked.
+/// - A scorer has no way to return an error, so every term's bytes are read when
+///   the union opens ([`UndecodedPostings`], 72 bytes a term) and only decoded
+///   later.
 pub(crate) struct PositionedTermUnion {
     docs: WindowedTermUnion,
     /// In a cell because [`Postings::term_freq`] moves the cursors too.
@@ -45,10 +47,9 @@ enum Terms {
 }
 
 struct UnopenedTerms {
-    inverted: Arc<InvertedIndexReader>,
-    infos: Vec<TermInfo>,
+    lists: Vec<UndecodedPostings>,
     /// The docs of the short lists, one list after the other in the order of
-    /// `infos`.
+    /// `lists`.
     short_docs: Arc<[DocId]>,
 }
 
@@ -58,7 +59,7 @@ struct UnopenedTerms {
 fn slot_window(infos: &[TermInfo], max_doc: DocId) -> u32 {
     let (lists, docs) = infos
         .iter()
-        .filter(|info| !is_short_list(info))
+        .filter(|info| !is_short_list(info.doc_freq))
         .fold((0u64, 0u64), |(lists, docs), info| {
             (lists + 1, docs + u64::from(info.doc_freq))
         });
@@ -88,11 +89,14 @@ impl PositionedTermUnion {
     ) -> io::Result<PositionedTermUnion> {
         let (docs, short_docs) =
             WindowedTermUnion::open_with_short_docs(inverted, infos, max_doc, window)?;
+        let lists = infos
+            .iter()
+            .map(|info| inverted.read_undecoded(info))
+            .collect::<io::Result<_>>()?;
         Ok(PositionedTermUnion {
             docs,
             terms: RefCell::new(Terms::Unopened(UnopenedTerms {
-                inverted: inverted.clone(),
-                infos: infos.to_vec(),
+                lists,
                 short_docs: short_docs.concat().into(),
             })),
         })
@@ -102,14 +106,13 @@ impl PositionedTermUnion {
 impl UnopenedTerms {
     /// The terms' cursors, each on its first doc at or after `doc`.
     fn open(&self, doc: DocId) -> DocUnion<SlotTerm> {
-        let mut terms = Vec::with_capacity(self.infos.len());
+        let mut terms = Vec::with_capacity(self.lists.len());
         let mut start = 0;
-        for info in &self.infos {
-            let mut term = if is_short_list(info) {
-                let end = start + info.doc_freq;
+        for list in &self.lists {
+            let mut term = if is_short_list(list.doc_freq()) {
+                let end = start + list.doc_freq();
                 let term = SlotTerm::Short(ShortTerm {
-                    inverted: self.inverted.clone(),
-                    info: info.clone(),
+                    list: list.clone(),
                     docs: self.short_docs.clone(),
                     start,
                     at: start,
@@ -119,7 +122,7 @@ impl UnopenedTerms {
                 start = end;
                 term
             } else {
-                SlotTerm::Long(Box::new(read_positioned(&self.inverted, info)))
+                SlotTerm::Long(Box::new(decode(list)))
             };
             if term.doc() < doc && term.seek(doc) == TERMINATED {
                 continue;
@@ -130,13 +133,10 @@ impl UnopenedTerms {
     }
 }
 
-/// The term's postings with positions. Read while a scorer runs, where no
-/// error can be returned: its bytes failing to read (its docs were read from
-/// them already) panics, as the caller must not take it for "no match".
-fn read_positioned(inverted: &InvertedIndexReader, info: &TermInfo) -> SegmentPostings {
-    inverted
-        .read_postings_from_terminfo(info, IndexRecordOption::WithFreqsAndPositions)
-        .expect("failed to read a matched term's positions")
+/// The term's postings with positions. Nothing is read here; damaged bytes
+/// panic, as they do in every list's decoder.
+fn decode(list: &UndecodedPostings) -> SegmentPostings {
+    list.decode().expect("a matched term's positions are damaged")
 }
 
 impl Terms {
@@ -198,14 +198,13 @@ enum SlotTerm {
 }
 
 struct ShortTerm {
-    inverted: Arc<InvertedIndexReader>,
-    info: TermInfo,
+    list: UndecodedPostings,
     /// The term's docs are `docs[start..end]`, the current one `docs[at]`.
     docs: Arc<[DocId]>,
     start: u32,
     at: u32,
     end: u32,
-    /// Read when a doc of the term is first asked.
+    /// Decoded when a doc of the term is first asked.
     positions: OnceCell<ShortPositions>,
 }
 
@@ -228,7 +227,7 @@ impl ShortTerm {
     /// The positions of the current doc.
     fn positions(&self) -> &[u32] {
         let all = self.positions.get_or_init(|| {
-            let mut postings = read_positioned(&self.inverted, &self.info);
+            let mut postings = decode(&self.list);
             let mut starts = Vec::with_capacity((self.end - self.start) as usize + 1);
             let mut positions = Vec::with_capacity((self.end - self.start) as usize);
             while postings.doc() != TERMINATED {
@@ -310,12 +309,14 @@ mod tests {
     use rand::{Rng, SeedableRng};
 
     use super::{slot_window, PositionedTermUnion, SlotTerm, Terms, MAX_WINDOW, MIN_WINDOW};
+    use crate::collector::Count;
+    use crate::directory::failing_directory::FailingDirectory;
     use crate::docset::{DocSet, TERMINATED};
     use crate::index::InvertedIndexReader;
     use crate::postings::{Postings, TermInfo};
-    use crate::query::SimpleUnion;
+    use crate::query::{RegexPhraseQuery, SimpleUnion};
     use crate::schema::{Field, IndexRecordOption, Schema, TEXT};
-    use crate::{Index, IndexWriter, Term};
+    use crate::{Index, IndexSettings, IndexWriter, TantivyError, Term};
 
     const DOCS: u32 = 6000;
 
@@ -443,10 +444,10 @@ mod tests {
         Ok(())
     }
 
-    /// Walking the docs opens no term's positions, and a doc's positions read
-    /// those of the terms that hold it only.
+    /// Walking the docs decodes no term's positions, and a doc's positions
+    /// decode those of the terms that hold it only.
     #[test]
-    fn reads_the_positions_asked_for_only() -> crate::Result<()> {
+    fn decodes_the_positions_asked_for_only() -> crate::Result<()> {
         let mut rng = StdRng::seed_from_u64(7);
         let (index, field) = build(80, &mut rng)?;
         let searcher = index.reader()?.searcher();
@@ -480,6 +481,47 @@ mod tests {
             .count();
         assert!(holding > 0);
         assert_eq!(read, holding);
+        Ok(())
+    }
+
+    /// A read that fails is the error of the scorer's opening, with its I/O
+    /// kind; an open scorer reads nothing, so it goes on.
+    #[test]
+    fn a_failed_read_is_an_error() -> crate::Result<()> {
+        use std::io::ErrorKind;
+        let mut schema_builder = Schema::builder();
+        let text = schema_builder.add_text_field("text", TEXT);
+        let directory = FailingDirectory::default();
+        let index = Index::create(
+            directory.clone(),
+            schema_builder.build(),
+            IndexSettings::default(),
+        )?;
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        for doc in 0..300 {
+            writer.add_document(doc!(text => if doc % 100 == 0 { "aa bb rare" } else { "aa bb" }))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let inverted = searcher.segment_reader(0).inverted_index(text)?;
+        let infos = infos(&inverted, text, &["aa".to_string(), "rare".to_string()]);
+        let mut open = PositionedTermUnion::open(&inverted, &infos, 300)?;
+        let query = RegexPhraseQuery::new(text, vec!["a.*".into(), "b.*".into()]);
+        assert_eq!(searcher.search(&query, &Count)?, 300);
+
+        *directory.reads.lock().unwrap() = Some(ErrorKind::PermissionDenied);
+        let error = PositionedTermUnion::open(&inverted, &infos, 300).err();
+        assert_eq!(error.map(|e| e.kind()), Some(ErrorKind::PermissionDenied));
+        match searcher.search(&query, &Count) {
+            Err(TantivyError::IoError(e)) => assert_eq!(e.kind(), ErrorKind::PermissionDenied),
+            other => panic!("{other:?}"),
+        }
+        let mut positions = Vec::new();
+        open.positions(&mut positions);
+        assert_eq!(positions, [0, 2]);
+        assert_eq!(open.seek(299), 299);
+        open.positions(&mut positions);
+        assert_eq!(positions, [0]);
         Ok(())
     }
 

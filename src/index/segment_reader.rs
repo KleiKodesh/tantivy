@@ -468,7 +468,7 @@ impl SegmentReader {
         for plugin in self.index.all_plugins() {
             let plugin_usage = plugin
                 .space_usage(self)
-                .map_err(|err| io::Error::other(err.to_string()))?;
+                .map_err(crate::TantivyError::into_io)?;
             components.extend(plugin_usage);
         }
         let deletes = self
