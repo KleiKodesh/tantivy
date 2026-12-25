@@ -798,6 +798,7 @@ fn write_postings_merge(
         }
     }
     if let Some(p) = progress {
+        p.control.check()?;
         p.control.report(ReorderStage::Postings, p.total, p.total);
     }
     Ok(())
