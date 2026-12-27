@@ -103,6 +103,10 @@ impl DocSet for AllScorer {
     fn size_hint(&self) -> u32 {
         self.max_doc
     }
+
+    fn reads_to_first(&self) -> bool {
+        false
+    }
 }
 
 impl Scorer for AllScorer {

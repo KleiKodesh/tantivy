@@ -138,6 +138,10 @@ impl<S: Scorer> DocSet for BoostScorer<S> {
         self.underlying.cost()
     }
 
+    fn reads_to_first(&self) -> bool {
+        self.underlying.reads_to_first()
+    }
+
     fn count(&mut self, alive_bitset: &AliveBitSet) -> u32 {
         self.underlying.count(alive_bitset)
     }

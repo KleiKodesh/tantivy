@@ -104,6 +104,10 @@ impl<TDocSet: DocSet> DocSet for SimpleUnion<TDocSet> {
         self.docsets.iter().map(|docset| docset.cost()).sum()
     }
 
+    fn reads_to_first(&self) -> bool {
+        self.docsets.iter().any(|docset| docset.reads_to_first())
+    }
+
     fn count_including_deleted(&mut self) -> u32 {
         if self.doc == TERMINATED {
             return 0u32;

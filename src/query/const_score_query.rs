@@ -157,6 +157,10 @@ impl<TDocSet: DocSet> DocSet for ConstScorer<TDocSet> {
     fn cost(&self) -> u64 {
         self.docset.cost()
     }
+
+    fn reads_to_first(&self) -> bool {
+        self.docset.reads_to_first()
+    }
 }
 
 impl<TDocSet: DocSet + 'static> Scorer for ConstScorer<TDocSet> {

@@ -169,12 +169,9 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> DocSet
             .unwrap_or(0u32)
     }
 
+    /// The documents of all its clauses: it reads every one of them.
     fn cost(&self) -> u64 {
-        self.chains
-            .iter()
-            .map(|docset| docset.cost())
-            .max()
-            .unwrap_or(0u64)
+        self.chains.iter().map(|docset| docset.cost()).sum()
     }
 }
 
@@ -355,5 +352,14 @@ mod tests {
         assert_eq!(scorer.score(), 3.0);
         assert_eq!(scorer.advance(), 3);
         assert_eq!(scorer.score(), 2.0);
+    }
+    #[test]
+    fn test_cost_and_first_doc() {
+        let clause = |docs: Vec<DocId>| ConstScorer::new(VecDocSet::from(docs), 1.0);
+        let clauses = [vec![1, 5], vec![2, 5, 6], vec![5]].map(clause);
+        let scorer = Disjunction::new(clauses, DoNothingCombiner, 2);
+        assert_eq!(scorer.doc(), 5);
+        assert!(scorer.reads_to_first());
+        assert_eq!(scorer.cost(), 6);
     }
 }

@@ -306,6 +306,10 @@ impl DocSet for DocUnion {
     fn size_hint(&self) -> u32 {
         self.docs().min(self.lists.max_doc)
     }
+
+    fn reads_to_first(&self) -> bool {
+        false
+    }
 }
 
 impl Postings for DocUnion {

@@ -199,6 +199,10 @@ impl DocSet for SegmentPostings {
     fn size_hint(&self) -> u32 {
         self.len() as u32
     }
+
+    fn reads_to_first(&self) -> bool {
+        false
+    }
 }
 
 impl HasLen for SegmentPostings {

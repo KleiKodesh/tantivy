@@ -19,7 +19,7 @@ pub struct TieredScore {
 impl TieredScore {
     /// The sum of `scores`, added up in their order. With each score at most another's, the sum is
     /// at most the other's (a rounded sum of floats never goes down when a term goes up).
-    fn sum(scores: impl Iterator<Item = TieredScore>) -> TieredScore {
+    pub fn sum(scores: impl Iterator<Item = TieredScore>) -> TieredScore {
         scores.fold(TieredScore::default(), |sum, score| TieredScore {
             tier: sum.tier + score.tier,
             rest: sum.rest + score.rest,
@@ -91,6 +91,8 @@ enum Candidates {
     All,
     /// Those of a clause other than this many, the costliest: these alone do not reach a place.
     Without(usize),
+    /// The same, where the query holds fewer documents than those clauses: it leads to them.
+    Matching,
     None,
 }
 
@@ -98,8 +100,8 @@ enum Candidates {
 ///
 /// The clauses do not decide what matches: the query's own scorer does. Once the places are taken,
 /// a document must beat the last of them. The costliest clauses whose bounds together do not reach
-/// that are left out (as MaxScore does): only the documents of the others are looked at. Such a
-/// document is given up as soon as the clauses asked so far, and the bounds of the others, do not
+/// that are left out (as MaxScore does): only the documents of the others are looked at, or the
+/// query's where these are fewer. Such a document is given up as soon as the clauses asked so far, and the bounds of the others, do not
 /// reach a place.
 ///
 /// Unlike [Block-WAND](crate::query::Weight::for_each_pruning), the scores are summed in the order
@@ -117,6 +119,10 @@ pub struct PrunedScan {
     /// The others, the costliest first, and each one's place there.
     by_cost: Vec<usize>,
     cost_place: Vec<Option<usize>>,
+    /// Per place in `by_cost`: the cost of the clauses from there on.
+    cost_from: Vec<u64>,
+    /// The query's cost.
+    query_cost: u64,
     /// The clauses in the order a document is asked for them: those not slow, then the slow ones,
     /// the highest bound first.
     quick: Vec<usize>,
@@ -161,6 +167,10 @@ impl PrunedScan {
         for (place, &clause) in by_cost.iter().enumerate() {
             cost_place[clause] = Some(place);
         }
+        let mut cost_from: Vec<u64> = by_cost.iter().map(|&clause| costs[clause]).collect();
+        for place in (1..cost_from.len()).rev() {
+            cost_from[place - 1] = cost_from[place - 1].saturating_add(cost_from[place]);
+        }
         asked.sort_by(|&left, &right| {
             let (a, b) = (bounds[left], bounds[right]);
             b.tier
@@ -172,6 +182,7 @@ impl PrunedScan {
             .into_iter()
             .partition(|&clause| clauses[clause].is_slow());
         PrunedScan {
+            query_cost: query.cost(),
             query,
             gate: None,
             scores: bounds.clone(),
@@ -179,6 +190,7 @@ impl PrunedScan {
             constant,
             by_cost,
             cost_place,
+            cost_from,
             quick,
             slow,
             clauses,
@@ -194,16 +206,13 @@ impl PrunedScan {
         self
     }
 
-    /// About how many documents a scan from `doc` on reads, by what the places need now.
+    /// About how many documents a scan of the segment looks at, by what the places need from `doc`
+    /// on: those of the query, or of the clauses that lead to its candidates.
     pub fn cost(&self, doc: DocId, places: &dyn FirstPlaces) -> u64 {
         match self.candidates(doc, places) {
             Candidates::None => 0,
-            Candidates::All => self.query.cost(),
-            Candidates::Without(costliest) => {
-                let clauses = self.by_cost[costliest..].iter();
-                let costs = clauses.map(|&clause| self.clauses[clause].cost());
-                costs.fold(0, u64::saturating_add).min(self.query.cost())
-            }
+            Candidates::All | Candidates::Matching => self.query_cost,
+            Candidates::Without(costliest) => self.cost_from[costliest],
         }
     }
 
@@ -226,7 +235,7 @@ impl PrunedScan {
             }
             doc = match candidates {
                 Candidates::None => return TERMINATED,
-                Candidates::All => seek(self.query.as_mut(), doc),
+                Candidates::All | Candidates::Matching => seek(self.query.as_mut(), doc),
                 Candidates::Without(costliest) => self.by_cost[costliest..]
                     .iter()
                     .map(|&clause| self.clauses[clause].seek(doc))
@@ -277,10 +286,11 @@ impl PrunedScan {
                 short = middle;
             }
         }
-        if short == self.by_cost.len() {
-            return Candidates::None;
+        match self.cost_from.get(short) {
+            None => Candidates::None,
+            Some(&cost) if self.query_cost <= cost => Candidates::Matching,
+            Some(_) => Candidates::Without(short),
         }
-        Candidates::Without(short)
     }
 
     /// Sets `scores` to the bounds of the clauses that count for `doc`. Returns how many of the
@@ -324,6 +334,8 @@ impl PrunedScan {
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
 
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -337,6 +349,8 @@ mod tests {
         bound: TieredScore,
         slow: bool,
         holds_all: bool,
+        /// How many documents it was asked for a score.
+        asked: Arc<AtomicUsize>,
     }
 
     impl ListClause {
@@ -351,6 +365,7 @@ mod tests {
                 at: 0,
                 slow: false,
                 holds_all: false,
+                asked: Arc::default(),
             }
         }
     }
@@ -369,6 +384,7 @@ mod tests {
             self.docs.get(self.at).map_or(TERMINATED, |&(doc, _)| doc)
         }
         fn score(&mut self, doc: DocId) -> TieredScore {
+            self.asked.fetch_add(1, AtomicOrdering::Relaxed);
             if self.seek(doc) == doc {
                 self.docs[self.at].1
             } else {
@@ -597,5 +613,30 @@ mod tests {
         // the two clauses that matter meet in one document in 2000
         let clauses = vec![clause(1, 1.0), clause(1000, 100.0), clause(80, 10.0)];
         assert!(looked_at(clauses) < 60);
+    }
+
+    #[test]
+    fn the_rarer_of_the_query_and_the_clauses_leads() {
+        // a clause of `every` document that scores 1, and 2 once at the start, where the query has
+        // no document: every other one of its documents seems to reach a place until it is asked
+        let asked = |query: usize, every: usize| {
+            let docs = (1..100_000).step_by(every);
+            let docs = docs.map(|doc| (doc, score(if doc == 1 { 2.0 } else { 1.0 }, 0.0)));
+            let clause = ListClause::new(docs.collect());
+            let asked = clause.asked.clone();
+            let query = (0..100_000).step_by(query).collect();
+            let mut scan = PrunedScan::new(scorer(query), vec![Box::new(clause)]);
+            let mut best = Best::new(10, None);
+            scan.run(0..100_000, &mut best);
+            assert_eq!(best.places.len(), 10);
+            let cost = scan.cost(0, &best);
+            (asked.load(AtomicOrdering::Relaxed), cost)
+        };
+        // a query of 100 documents, a clause of all: each document of the query
+        assert_eq!(asked(1000, 1), (100, 100));
+        // a query of all documents, a clause of 100: the first 10 of the query, then the clause's
+        let (looked_at, cost) = asked(1, 1000);
+        assert_eq!(cost, 100);
+        assert!(looked_at <= 10 + 100, "{looked_at}");
     }
 }
