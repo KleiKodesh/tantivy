@@ -156,6 +156,21 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> DocSet
         self.current_doc
     }
 
+    /// The clauses before `target` seek it: the documents between are not read.
+    fn seek(&mut self, target: DocId) -> DocId {
+        if self.current_doc >= target {
+            return self.current_doc;
+        }
+        let mut chains = std::mem::take(&mut self.chains).into_vec();
+        for chain in &mut chains {
+            if chain.doc() < target {
+                chain.seek(target);
+            }
+        }
+        self.chains = BinaryHeap::from(chains);
+        self.advance()
+    }
+
     #[inline]
     fn doc(&self) -> DocId {
         self.current_doc
@@ -361,5 +376,38 @@ mod tests {
         assert_eq!(scorer.doc(), 5);
         assert!(scorer.reads_to_first());
         assert_eq!(scorer.cost(), 6);
+    }
+    #[test]
+    fn test_seek() {
+        let lists: [Vec<DocId>; 3] = [
+            (0..300).step_by(2).collect(),
+            (0..300).step_by(3).collect(),
+            (0..200).step_by(5).collect(),
+        ];
+        let matching = conjunct(&lists, 2);
+        let scorer = || {
+            let clauses = lists.iter().cloned().map(VecDocSet::from);
+            let clauses = clauses.map(|docs| ConstScorer::new(docs, 1.0));
+            Disjunction::new(clauses, SumCombiner::default(), 2)
+        };
+        let score = |doc: DocId| lists.iter().filter(|docs| docs.contains(&doc)).count() as Score;
+        for step in [1, 2, 7, 50, 301] {
+            let mut scorer = scorer();
+            for target in (0..400).step_by(step) {
+                let at = matching.partition_point(|&doc| doc < target.max(scorer.doc()));
+                let expected = matching.get(at).copied().unwrap_or(TERMINATED);
+                assert_eq!(scorer.seek(target), expected, "{target} by {step}");
+                assert_eq!(scorer.doc(), expected);
+                if expected == TERMINATED {
+                    break;
+                }
+                assert_eq!(scorer.score(), score(expected));
+                // on from there
+                if target % 3 == 0 {
+                    let next = matching.get(at + 1).copied().unwrap_or(TERMINATED);
+                    assert_eq!(scorer.advance(), next);
+                }
+            }
+        }
     }
 }
