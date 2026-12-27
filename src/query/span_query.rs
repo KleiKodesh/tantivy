@@ -63,7 +63,7 @@ pub trait SpanTermSource: Send + Sync + 'static {
 impl<A> SpanTermSource for AutomatonWeight<A>
 where
     A: Automaton + Send + Sync + 'static,
-    A::State: Clone,
+    A::State: Clone + Send,
 {
     fn match_term_infos(&self, reader: &SegmentReader) -> crate::Result<Vec<TermInfo>> {
         self.get_match_term_infos(reader)

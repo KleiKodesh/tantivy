@@ -143,6 +143,8 @@ impl TermDictionary {
     /// characters, see [`ZeroWidthChars`]) at a time. Stop pulling levels
     /// when enough terms are collected.
     ///
+    /// A long level is walked on the current rayon pool, if there is one.
+    ///
     /// With the FST dictionary this is a breadth-first walk of the FST and
     /// the levels that are never pulled are never visited. The SSTable
     /// dictionary has no such structure: it walks the whole expansion once
@@ -154,10 +156,25 @@ impl TermDictionary {
         zero_width: ZeroWidthChars,
     ) -> ShortestFirstTerms<'a, A>
     where
-        A: Automaton,
-        A::State: Clone,
+        A: Automaton + Sync,
+        A::State: Clone + Send,
     {
-        ShortestFirstTerms::new(&self.0, automaton, zero_width)
+        self.search_shortest_first_by_class(automaton, zero_width, None)
+    }
+
+    /// As [`search_shortest_first`](Self::search_shortest_first), with the
+    /// class of each term ([`ClassOf`]).
+    pub(crate) fn search_shortest_first_by_class<'a, A>(
+        &'a self,
+        automaton: &'a A,
+        zero_width: ZeroWidthChars,
+        class_of: Option<&'a ClassOf>,
+    ) -> ShortestFirstTerms<'a, A>
+    where
+        A: Automaton + Sync,
+        A::State: Clone + Send,
+    {
+        ShortestFirstTerms::new(&self.0, automaton, zero_width, class_of)
     }
 
     /// Returns a range builder, to stream all of the terms
@@ -326,6 +343,20 @@ impl ZeroWidthChars {
         !self.ranges.is_empty()
     }
 
+    /// The first bytes of the zero-width multi-byte characters, one bit each
+    /// (and of others that begin with them).
+    #[cfg(not(feature = "quickwit"))]
+    pub(crate) fn multibyte_leads(&self) -> [u64; 4] {
+        let lead = |c: char| c.encode_utf8(&mut [0; 4]).as_bytes()[0];
+        let mut leads = [0u64; 4];
+        for &(first, last) in self.ranges {
+            for byte in lead(first)..=lead(last) {
+                leads[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+            }
+        }
+        leads
+    }
+
     /// Whether no character is zero-width.
     pub fn is_empty(&self) -> bool {
         self.ascii == [0; 2] && self.ranges.is_empty()
@@ -466,50 +497,88 @@ impl ZeroWidthChars {
 /// with its [`TermInfo`], in byte order.
 pub type ShortestFirstLevel = Vec<(Vec<u8>, TermInfo)>;
 
+/// The class of a term, by how it begins, and whether every longer term that begins so is of it
+/// too (asked for a beginning as long as that is not so). Under a cap the terms of class 0 come
+/// first, then those of class 1, and so on.
+pub type ClassOf = dyn Fn(&[u8]) -> (u32, bool) + Send + Sync;
+
+/// One length of a shortest-first walk: every matching term of it, with its
+/// [`TermInfo`] and its class, in byte order.
+pub(crate) type ClassedLevel = Vec<(Vec<u8>, TermInfo, u32)>;
+
+/// The nodes the shortest-first walks came to so far in this process.
+#[cfg(not(feature = "quickwit"))]
+pub(crate) fn nodes_walked() -> u64 {
+    fst_termdict::shortest_first::nodes_walked()
+}
+
+/// (The SSTable dictionary's walk has no nodes.)
+#[cfg(feature = "quickwit")]
+pub(crate) fn nodes_walked() -> u64 {
+    0
+}
+
 /// Shortest-first walk over a [`TermDictionary`]: see
 /// [`TermDictionary::search_shortest_first`].
 #[cfg(not(feature = "quickwit"))]
 pub struct ShortestFirstTerms<'a, A: Automaton> {
     dict: &'a fst_termdict::TermDictionary,
     walk: fst_termdict::shortest_first::ShortestFirstWalk<'a, A>,
+    /// The length of the next step's terms.
+    length: usize,
 }
 
 #[cfg(not(feature = "quickwit"))]
 impl<'a, A> ShortestFirstTerms<'a, A>
 where
-    A: Automaton,
-    A::State: Clone,
+    A: Automaton + Sync,
+    A::State: Clone + Send,
 {
     fn new(
         dict: &'a fst_termdict::TermDictionary,
         automaton: &'a A,
         zero_width: ZeroWidthChars,
+        class_of: Option<&'a ClassOf>,
     ) -> Self {
         ShortestFirstTerms {
             dict,
-            walk: dict.search_shortest_first(automaton, zero_width),
+            walk: dict.search_shortest_first(automaton, zero_width, class_of),
+            length: 0,
         }
     }
 
-    /// The next non-empty level: (length in characters, its terms). `None`
-    /// when the walk is exhausted.
-    pub fn next_level(&mut self) -> io::Result<Option<(usize, ShortestFirstLevel)>> {
-        let Some(level) = self.walk.next() else {
+    /// The terms one character longer than the last ones (from no character
+    /// on; there may be none); `None` when the walk is exhausted.
+    pub(crate) fn step(&mut self) -> io::Result<Option<ClassedLevel>> {
+        let Some(level) = self.walk.step() else {
             return Ok(None);
         };
-        let length = self.walk.level() - 1;
-        let dict = self.dict;
-        let terms = level
-            .into_iter()
-            .map(|(key, ord)| (key, dict.term_info_from_ord(ord)))
-            .collect();
-        Ok(Some((length, terms)))
+        self.length += 1;
+        let terms = level.into_iter().map(|found| {
+            (
+                found.key,
+                self.dict.term_info_from_ord(found.ord),
+                found.class,
+            )
+        });
+        Ok(Some(terms.collect()))
     }
 
-    /// True when a later [`next_level`](Self::next_level) call would return
-    /// a level: searches depth first for one more match (stops at the first).
-    pub fn has_more(&mut self) -> io::Result<bool> {
-        Ok(self.walk.has_more())
+    /// How many beginnings of terms the walk holds.
+    pub(crate) fn width(&self) -> usize {
+        self.walk.width()
+    }
+
+    /// Whether a later step has a term of `class` or a later one (0: any):
+    /// searches depth first for one (stops at the first).
+    pub(crate) fn has_more_from(&self, class: u32) -> bool {
+        self.walk.has_more(class)
+    }
+
+    /// Goes on without the terms of `class` and the later ones. (One whose
+    /// class shows only later may still come.)
+    pub(crate) fn leave_out(&mut self, class: u32) {
+        self.walk.leave_out(class);
     }
 }
 
@@ -523,64 +592,102 @@ pub struct ShortestFirstTerms<'a, A: Automaton> {
     dict: &'a sstable_termdict::TermDictionary,
     automaton: &'a A,
     zero_width: ZeroWidthChars,
-    levels: Option<std::vec::IntoIter<(usize, ShortestFirstLevel)>>,
+    class_of: Option<&'a ClassOf>,
+    /// The levels left, by length. None: not walked.
+    levels: Option<std::collections::BTreeMap<usize, ClassedLevel>>,
+    /// The length of the next step's terms.
+    length: usize,
 }
 
 #[cfg(feature = "quickwit")]
 impl<'a, A> ShortestFirstTerms<'a, A>
 where
-    A: Automaton,
-    A::State: Clone,
+    A: Automaton + Sync,
+    A::State: Clone + Send,
 {
     fn new(
         dict: &'a sstable_termdict::TermDictionary,
         automaton: &'a A,
         zero_width: ZeroWidthChars,
+        class_of: Option<&'a ClassOf>,
     ) -> Self {
         ShortestFirstTerms {
             dict,
             automaton,
             zero_width,
+            class_of,
             levels: None,
+            length: 0,
         }
     }
 
+    fn walk(&self) -> io::Result<std::collections::BTreeMap<usize, ClassedLevel>> {
+        let mut levels = std::collections::BTreeMap::<usize, ClassedLevel>::new();
+        let mut stream = self.dict.search(self.automaton).into_stream()?;
+        while stream.advance() {
+            let key = stream.key();
+            let class = self.class_of.map_or(0, |class_of| class_of(key).0);
+            levels
+                .entry(self.zero_width.term_len(key))
+                .or_default()
+                .push((key.to_vec(), stream.value().clone(), class));
+        }
+        Ok(levels)
+    }
+
+    /// The terms one character longer than the last ones (from no character
+    /// on; there may be none); `None` when the walk is exhausted.
+    pub(crate) fn step(&mut self) -> io::Result<Option<ClassedLevel>> {
+        let mut levels = match self.levels.take() {
+            Some(levels) => levels,
+            None => self.walk()?,
+        };
+        let level = (!levels.is_empty()).then(|| levels.remove(&self.length).unwrap_or_default());
+        self.levels = Some(levels);
+        self.length += 1;
+        Ok(level)
+    }
+
+    /// (The whole expansion is walked at once.)
+    pub(crate) fn width(&self) -> usize {
+        0
+    }
+
+    /// Whether a later step has a term of `class` or a later one.
+    pub(crate) fn has_more_from(&self, class: u32) -> bool {
+        let mut left = self
+            .levels
+            .iter()
+            .flat_map(|levels| levels.values().flatten());
+        left.any(|(_, _, own)| *own >= class)
+    }
+
+    /// Goes on without the terms of `class` and the later ones.
+    pub(crate) fn leave_out(&mut self, class: u32) {
+        for level in self
+            .levels
+            .iter_mut()
+            .flat_map(|levels| levels.values_mut())
+        {
+            level.retain(|(_, _, own)| *own < class);
+        }
+    }
+}
+
+impl<A> ShortestFirstTerms<'_, A>
+where
+    A: Automaton + Sync,
+    A::State: Clone + Send,
+{
     /// The next non-empty level: (length in characters, its terms). `None`
     /// when the walk is exhausted.
     pub fn next_level(&mut self) -> io::Result<Option<(usize, ShortestFirstLevel)>> {
-        if self.levels.is_none() {
-            let mut by_len: std::collections::BTreeMap<usize, ShortestFirstLevel> =
-                std::collections::BTreeMap::new();
-            let mut stream = self.dict.search(self.automaton).into_stream()?;
-            while stream.advance() {
-                let key = stream.key().to_vec();
-                let len = self.zero_width.term_len(&key);
-                by_len
-                    .entry(len)
-                    .or_default()
-                    .push((key, stream.value().clone()));
+        while let Some(level) = self.step()? {
+            if !level.is_empty() {
+                let terms = level.into_iter().map(|(key, info, _)| (key, info));
+                return Ok(Some((self.length - 1, terms.collect())));
             }
-            self.levels = Some(by_len.into_iter().collect::<Vec<_>>().into_iter());
         }
-        Ok(self.levels.as_mut().unwrap().next())
-    }
-
-    /// True when a later [`next_level`](Self::next_level) call would return
-    /// a level.
-    pub fn has_more(&mut self) -> io::Result<bool> {
-        if self.levels.is_none() {
-            let Some(first) = self.next_level()? else {
-                return Ok(false);
-            };
-            let rest: Vec<_> = self.levels.take().unwrap().collect();
-            self.levels = Some(
-                std::iter::once(first)
-                    .chain(rest)
-                    .collect::<Vec<_>>()
-                    .into_iter(),
-            );
-            return Ok(true);
-        }
-        Ok(self.levels.as_ref().unwrap().len() > 0)
+        Ok(None)
     }
 }
