@@ -100,6 +100,10 @@ where
     fn size_hint(&self) -> u32 {
         self.underlying_docset.size_hint()
     }
+
+    fn cost(&self) -> u64 {
+        self.underlying_docset.cost()
+    }
 }
 
 impl<TScorer, TExclusionSet> Scorer for Exclude<TScorer, TExclusionSet>
