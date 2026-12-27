@@ -75,7 +75,7 @@ pub use self::set_query::TermSetQuery;
 pub use self::term_query::TermQuery;
 pub(crate) use self::segment_memo::SegmentMemo;
 pub use self::segment_memo::SharedTermLists;
-pub use self::union::{BufferedUnionScorer, DocUnion, TermLists};
+pub use self::union::{BufferedUnionScorer, DocUnion, PositionsOf, TermLists};
 #[cfg(test)]
 pub use self::vec_docset::VecDocSet;
 pub use self::weight::Weight;

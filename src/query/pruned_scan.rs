@@ -74,6 +74,12 @@ pub trait FirstPlaces {
     /// Called for every range of which documents are passed over.
     fn skips(&mut self) {}
 
+    /// No document from `doc` on can take a place: the scan ends there. Every one before it was
+    /// offered, unless [`skips`](Self::skips) was called.
+    fn ends(&mut self, _doc: DocId) {
+        self.skips();
+    }
+
     /// True ends the scan (asked every now and then).
     fn is_stopped(&self) -> bool {
         false
@@ -286,8 +292,10 @@ impl PrunedScan {
     /// [`candidates`](Self::candidates), for a scan that goes by them.
     fn lead(&self, doc: DocId, places: &mut dyn FirstPlaces, skips: &mut bool) -> Candidates {
         let candidates = self.candidates(doc, places);
-        if matches!(candidates, Candidates::None | Candidates::Without(_)) {
-            skip(places, skips);
+        match candidates {
+            Candidates::None if !*skips => places.ends(doc),
+            Candidates::Without(_) => skip(places, skips),
+            Candidates::None | Candidates::All | Candidates::Matching => {}
         }
         candidates
     }
@@ -491,6 +499,42 @@ mod tests {
 
     fn scorer(docs: Vec<DocId>) -> Box<dyn Scorer> {
         Box::new(ConstScorer::new(VecDocSet::from(docs), 1.0))
+    }
+
+    /// The scan ends where the last place scores the most there is, and says so.
+    #[test]
+    fn tells_where_no_document_can_take_a_place() {
+        struct Ending(Best, Option<DocId>, bool);
+        impl FirstPlaces for Ending {
+            fn admits(&self, doc: DocId, bound: TieredScore) -> bool {
+                self.0.admits(doc, bound)
+            }
+            fn keeps(&mut self, doc: DocId) -> bool {
+                self.0.keeps(doc)
+            }
+            fn offer(&mut self, doc: DocId, score: TieredScore) -> bool {
+                self.0.offer(doc, score)
+            }
+            fn skips(&mut self) {
+                self.2 = true;
+            }
+            fn ends(&mut self, doc: DocId) {
+                self.1.get_or_insert(doc);
+            }
+        }
+        let max_doc = 100_000;
+        let docs = (0..max_doc).map(|doc| (doc, score(1.0, 0.0))).collect();
+        let clause = ListClause {
+            holds_all: true,
+            ..ListClause::new(docs)
+        };
+        let mut scan = PrunedScan::new(scorer((0..max_doc).collect()), vec![Box::new(clause)]);
+        let mut places = Ending(Best::new(10, None), None, false);
+        scan.run(0..max_doc, &mut places);
+        let end = places.1.expect("the scan ended");
+        assert!(!places.2);
+        assert_eq!(places.0.looked_at, end as usize);
+        assert!(end < max_doc / 2, "{end}");
     }
 
     #[test]

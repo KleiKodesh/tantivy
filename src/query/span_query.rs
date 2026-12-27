@@ -40,7 +40,7 @@ use crate::query::explanation::does_not_match;
 use crate::query::union::{DocUnion, TermLists};
 use crate::query::{
     AutomatonWeight, EmptyScorer, EnableScoring, Explanation, Query, Scorer, SharedTermLists,
-    Weight,
+    TermScope, Weight,
 };
 use crate::schema::{Field, IndexRecordOption, Term};
 use crate::{DocId, Score};
@@ -108,6 +108,8 @@ pub struct SpanQuery {
     window: Option<u32>,
     /// See [`SpanQuery::term_lists`].
     lists: Arc<SharedTermLists>,
+    /// See [`SpanQuery::set_doc_scope`].
+    scope: Option<TermScope>,
 }
 
 impl std::fmt::Debug for SpanQuery {
@@ -132,6 +134,7 @@ impl SpanQuery {
             ordered: true,
             window: None,
             lists: Arc::default(),
+            scope: None,
         }
     }
 
@@ -150,6 +153,14 @@ impl SpanQuery {
     /// terms (a score of the matches) takes them from here, or opens them here for the scorers.
     pub fn term_lists(&self) -> Arc<SharedTermLists> {
         self.lists.clone()
+    }
+
+    /// Only the docs of `scope` (e.g. the book a search is limited to) are asked for: the scorers
+    /// read the posting lists there alone (from the first doc of its ranges to the last), and
+    /// give no doc outside. Which terms a slot matches does not change.
+    pub fn set_doc_scope(&mut self, scope: Option<TermScope>) {
+        self.scope = scope;
+        self.lists = Arc::default();
     }
 
     /// Ordered (default): slots must appear in query order. Unordered: each
@@ -188,6 +199,7 @@ impl Query for SpanQuery {
             ordered: self.ordered,
             window: self.window,
             lists: self.lists.clone(),
+            scope: self.scope.clone(),
         }))
     }
 }
@@ -200,12 +212,14 @@ struct SpanWeight {
     window: Option<u32>,
     /// Each slot's, shared by the scorers of a segment ([`SpanQuery::term_lists`]).
     lists: Arc<SharedTermLists>,
+    scope: Option<TermScope>,
 }
 
 impl SpanWeight {
     /// Opens every slot's lists in `reader`'s segment. None: a slot has no term there.
     fn open_lists(&self, reader: &SegmentReader) -> crate::Result<Option<Vec<TermLists>>> {
         let inverted_index = reader.inverted_index(self.field)?;
+        let docs = TermScope::docs_of(self.scope.as_ref(), reader)?;
         // Expansion caps are each slot's own business (an AutomatonWeight
         // slot caps by rank); a span never fails for being broad.
         let mut lists = Vec::with_capacity(self.slots.len());
@@ -214,11 +228,12 @@ impl SpanWeight {
             if term_infos.is_empty() {
                 return Ok(None); // a slot with no terms can't match
             }
-            lists.push(TermLists::open(
+            lists.push(TermLists::open_within(
                 &inverted_index,
                 &term_infos,
                 IndexRecordOption::WithFreqsAndPositions,
                 reader.max_doc(),
+                docs.clone(),
             )?);
         }
         Ok(Some(lists))
@@ -290,6 +305,8 @@ impl Weight for SpanWeight {
 /// Leapfrog intersection of the slot unions + per-doc span check.
 struct SpanScorer {
     slots: Vec<DocUnion>,
+    /// The slots, the one in the fewest docs first: it gives the docs the others are asked for.
+    lead: Vec<usize>,
     gaps: Vec<u32>,
     ordered: bool,
     window: Option<u32>,
@@ -315,8 +332,11 @@ impl SpanScorer {
         boost: Score,
     ) -> SpanScorer {
         let num_slots = slots.len();
+        let mut lead: Vec<usize> = (0..num_slots).collect();
+        lead.sort_by_key(|&slot| slots[slot].docs());
         let mut scorer = SpanScorer {
             slots,
+            lead,
             gaps,
             ordered,
             window,
@@ -332,16 +352,17 @@ impl SpanScorer {
         scorer
     }
 
-    /// Aligns all slots on a common doc (starting from slot 0's current doc)
+    /// Aligns all slots on a common doc (starting from the first slot of `lead`'s current doc)
     /// and returns it, or TERMINATED.
     fn align(&mut self) -> DocId {
-        let mut candidate = self.slots[0].doc();
+        let mut candidate = self.slots[self.lead[0]].doc();
         loop {
             if candidate == TERMINATED {
                 return TERMINATED;
             }
             let mut all_equal = true;
-            for slot in self.slots.iter_mut() {
+            for &slot in &self.lead {
+                let slot = &mut self.slots[slot];
                 let mut doc = slot.doc();
                 if doc < candidate {
                     doc = slot.seek(candidate);
@@ -369,7 +390,7 @@ impl SpanScorer {
             if self.span_matches() {
                 return doc;
             }
-            self.slots[0].advance();
+            self.slots[self.lead[0]].advance();
         }
     }
 
@@ -464,7 +485,7 @@ impl DocSet for SpanScorer {
         if self.doc == TERMINATED {
             return TERMINATED;
         }
-        self.slots[0].advance();
+        self.slots[self.lead[0]].advance();
         self.doc = self.find_from_current();
         self.doc
     }
@@ -473,7 +494,7 @@ impl DocSet for SpanScorer {
         if self.doc >= target {
             return self.doc;
         }
-        self.slots[0].seek(target);
+        self.slots[self.lead[0]].seek(target);
         self.doc = self.find_from_current();
         self.doc
     }
@@ -691,6 +712,34 @@ mod tests {
         assert_eq!(search(&index, &q)?, vec![0]);
         let q = SpanQuery::new(f, exact(f, "a")).then_within(2, exact(f, "b"));
         assert_eq!(search(&index, &q)?, vec![0, 1, 2]);
+        Ok(())
+    }
+
+    /// A scope gives the hits from its first doc to its last, and reads no more of the lists.
+    #[test]
+    fn a_doc_scope_reads_its_docs_alone() -> crate::Result<()> {
+        use crate::query::TermScope;
+        let lines: Vec<&str> = (0..5000)
+            .map(|i| ["a b", "b a", "a x b", "b", "a"][i * 7 % 5])
+            .collect();
+        let (index, f) = build(&lines)?;
+        let query = SpanQuery::new(f, exact(f, "a")).then_within(0, exact(f, "b"));
+        let every = search(&index, &query)?;
+        for (first, last) in [(0, 0), (130, 131), (1000, 1400), (4990, 9000)] {
+            let mut scoped = query.clone();
+            let ranges = move |_: &crate::SegmentReader| Ok(Some(vec![(first, last)]));
+            scoped.set_doc_scope(Some(TermScope(Arc::new(ranges))));
+            let expected: Vec<u32> = every
+                .iter()
+                .copied()
+                .filter(|doc| (first..=last).contains(doc))
+                .collect();
+            assert_eq!(search(&index, &scoped)?, expected, "{first}..={last}");
+        }
+        let mut nothing = query.clone();
+        nothing.set_doc_scope(Some(TermScope(Arc::new(|_| Ok(Some(Vec::new()))))));
+        assert!(search(&index, &nothing)?.is_empty());
+        assert_eq!(search(&index, &query)?, every);
         Ok(())
     }
 

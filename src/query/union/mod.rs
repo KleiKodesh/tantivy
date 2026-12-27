@@ -5,7 +5,7 @@ mod simple_union;
 mod term_lists;
 
 pub use buffered_union::BufferedUnionScorer;
-pub use doc_union::DocUnion;
+pub use doc_union::{DocUnion, PositionsOf};
 #[cfg(any(test, feature = "jitexpr"))]
 pub use simple_union::SimpleUnion;
 pub use term_lists::TermLists;

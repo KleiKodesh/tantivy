@@ -39,7 +39,26 @@ pub struct MatchedTermsSink {
     taken: Arc<AtomicU64>,
 }
 
+/// See [`MatchedTermsSink::terms_walked`].
+static TERMS_WALKED: AtomicU64 = AtomicU64::new(0);
+
+/// Terms a walk came to, added to [`TERMS_WALKED`] when it ends.
+struct Walked(u64);
+
+impl Drop for Walked {
+    fn drop(&mut self) {
+        TERMS_WALKED.fetch_add(self.0, Ordering::Relaxed);
+    }
+}
+
 impl MatchedTermsSink {
+    /// The matching terms the walks under a cap came to so far in this process, kept or not, for
+    /// tests.
+    #[doc(hidden)]
+    pub fn terms_walked() -> u64 {
+        TERMS_WALKED.load(Ordering::Relaxed)
+    }
+
     /// Creates an empty sink.
     pub fn new() -> MatchedTermsSink {
         MatchedTermsSink::default()
@@ -127,6 +146,24 @@ pub struct TermScope(
     #[allow(clippy::type_complexity)]
     pub Arc<dyn Fn(&SegmentReader) -> crate::Result<Option<Vec<(DocId, DocId)>>> + Send + Sync>,
 );
+
+impl TermScope {
+    /// The docs from the first of `scope` in `segment` to its last; every doc without a scope.
+    pub fn docs_of(
+        scope: Option<&TermScope>,
+        segment: &SegmentReader,
+    ) -> crate::Result<std::ops::Range<DocId>> {
+        let ranges = match scope {
+            Some(scope) => (scope.0)(segment)?,
+            None => None,
+        };
+        Ok(match ranges.as_deref() {
+            None => 0..segment.max_doc(),
+            Some([]) => 0..0,
+            Some([(first, _), .., (_, last)] | [(first, last)]) => *first..last.saturating_add(1),
+        })
+    }
+}
 
 impl fmt::Debug for TermScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -425,9 +462,11 @@ where
     ) -> io::Result<Option<Vec<StrippedGroup>>> {
         let mut forms: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
         let mut all = Vec::new();
+        let mut walked = Walked(0);
         for (at, dict) in dicts.iter().enumerate() {
             let mut stream = self.automaton_stream_with_keys(dict)?;
             while stream.advance() {
+                walked.0 += 1;
                 let info = stream.value();
                 if !in_scope(scopes, indexes, at as u32, info)? {
                     continue;
@@ -489,6 +528,7 @@ where
         }
         let mut kept: Vec<StrippedGroup> = Vec::new();
         let mut truncated = false;
+        let mut walked = Walked(0);
         while kept.len() < cap {
             refill!();
             let Some(length) = pending.iter().flatten().map(|(len, _)| *len).min() else {
@@ -498,6 +538,7 @@ where
             for (at, (slot, stale)) in pending.iter_mut().zip(stale.iter_mut()).enumerate() {
                 if slot.as_ref().is_some_and(|(len, _)| *len == length) {
                     let (_, terms) = slot.take().expect("checked above");
+                    walked.0 += terms.len() as u64;
                     for (key, info) in terms {
                         if in_scope(scopes, indexes, at as u32, &info)? {
                             level.push((key, info, at as u32));
@@ -927,7 +968,9 @@ where
                 builder.into_stream()?
             }
         };
+        let mut walked = Walked(0);
         while stream.advance() {
+            walked.0 += 1;
             if let Some(ranges) = scope {
                 if !term_in_doc_ranges(inverted, stream.value(), ranges)? {
                     continue;
@@ -1158,11 +1201,22 @@ fn settle_cut(
         let mut highs: Vec<u64> = groups.iter().map(|g| g.doc_freq).collect();
         let (_, &mut out_below, _) = lows.select_nth_unstable_by(room - 1, |a, b| b.cmp(a));
         let (_, &mut in_above, _) = highs.select_nth_unstable_by(room, |a, b| b.cmp(a));
-        for group in groups.iter_mut().filter(|g| g.terms.len() > 1 && !g.exact) {
-            if group.doc_freq >= out_below && group.min_docs() <= in_above {
-                group.doc_freq = union_doc_freq(indexes, &group.terms, &group.infos)?;
-                group.exact = true;
-            }
+        let contested: Vec<&mut StrippedGroup> = groups
+            .iter_mut()
+            .filter(|g| g.terms.len() > 1 && !g.exact)
+            .filter(|g| g.doc_freq >= out_below && g.min_docs() <= in_above)
+            .collect();
+        let settle = |group: &mut StrippedGroup| -> io::Result<()> {
+            group.doc_freq = union_doc_freq(indexes, &group.terms, &group.infos)?;
+            group.exact = true;
+            Ok(())
+        };
+        // (a thread of no pool reads them itself: rayon would start its global pool)
+        if contested.len() > 1 && rayon::current_thread_index().is_some() {
+            use rayon::prelude::*;
+            contested.into_par_iter().try_for_each(settle)?;
+        } else {
+            contested.into_iter().try_for_each(settle)?;
         }
     }
     Ok(())
@@ -1178,7 +1232,7 @@ fn union_doc_freq(
     infos: &[Option<Vec<(u32, TermInfo)>>],
 ) -> io::Result<u64> {
     let mut total = 0u64;
-    let (mut docs, mut term_docs, mut merged) = (Vec::new(), Vec::new(), Vec::new());
+    let mut docs = Vec::new();
     for (at, inverted) in indexes.iter().enumerate() {
         docs.clear();
         for (term, walked) in terms.iter().zip(infos) {
@@ -1194,48 +1248,18 @@ fn union_doc_freq(
             };
             let mut postings =
                 inverted.read_block_postings_from_terminfo(&info, IndexRecordOption::Basic)?;
-            term_docs.clear();
-            loop {
-                let block = postings.docs();
-                if block.is_empty() {
-                    break;
-                }
-                term_docs.extend_from_slice(block);
+            while !postings.docs().is_empty() {
+                docs.extend_from_slice(postings.docs());
                 postings.advance();
             }
-            // each term's docs come sorted: merged in, no sort
-            merge_sorted_dedup(&docs, &term_docs, &mut merged);
-            std::mem::swap(&mut docs, &mut merged);
         }
+        // (the stable sort takes each term's docs, in order already, as one run: many terms are
+        // merged in pairs, not one after the other into a growing list)
+        docs.sort();
+        docs.dedup();
         total += docs.len() as u64;
     }
     Ok(total)
-}
-
-/// `a` and `b` (each sorted, no repeats) into `out`, sorted, each doc once.
-fn merge_sorted_dedup(a: &[crate::DocId], b: &[crate::DocId], out: &mut Vec<crate::DocId>) {
-    out.clear();
-    out.reserve(a.len() + b.len());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => {
-                out.push(a[i]);
-                i += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                out.push(b[j]);
-                j += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                out.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
 }
 
 /// Groups a level's terms by their zero-width-stripped form, keeping the
