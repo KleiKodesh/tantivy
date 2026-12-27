@@ -1030,7 +1030,8 @@ impl LongList {
                         .sum::<u64>();
                     from = found;
                 }
-                next = block.1[found];
+                // (past the list's last doc)
+                next = block.1.get(found).copied().unwrap_or(TERMINATED);
                 if next == doc {
                     let freq = freqs.get(found).copied().unwrap_or(1);
                     each(doc, if has_positions { position } else { 0 }, freq);
