@@ -347,40 +347,6 @@ impl Postings for DocUnion {
     }
 }
 
-/// The merged positions of several terms ([`TermLists`]) in docs that are known: found by other,
-/// rarer words. A [`DocUnion`] reads what its lists have from one doc asked to the next; a union of
-/// thousands of terms has postings in most docs, and for few docs far apart nearly all of that is
-/// read for nothing. Here the docs are given a batch at a time ([`read`](Self::read)), and each list
-/// is gone through once a batch, only its blocks that may hold one of them decoded.
-pub struct PositionsOf {
-    lists: Arc<TermLists>,
-    terms: TermsReader,
-}
-
-impl PositionsOf {
-    /// Over `lists`, opened with positions ([`TermLists::open_places`] is enough).
-    pub fn new(lists: Arc<TermLists>) -> PositionsOf {
-        PositionsOf {
-            terms: TermsReader::new(&lists),
-            lists,
-        }
-    }
-
-    /// Reads the terms of `docs`, in ascending order and after those of the batch before.
-    pub fn read(&mut self, docs: &[DocId]) {
-        self.terms.read_of(&self.lists, docs);
-    }
-
-    /// The positions of the terms in `doc` (sorted, each once) into `output`, none when no term is
-    /// in it. `doc`: of the last batch, asked in ascending order.
-    pub fn positions(&mut self, doc: DocId, output: &mut Vec<u32>) {
-        output.clear();
-        debug_assert!(doc < self.terms.end);
-        self.terms.seek(&self.lists, doc);
-        self.terms.append_positions(&self.lists, 0, output);
-    }
-}
-
 /// A posting of a longer list.
 struct ListedDoc {
     doc: DocId,
@@ -501,55 +467,11 @@ impl TermsReader {
                 );
             }
         }
-        self.sort_listed();
-    }
-
-    /// Puts what was listed, one list after the other, in doc order.
-    fn sort_listed(&mut self) {
+        // what was listed, one list after the other, in doc order
         self.buffers.postings.0 += self.listed.len() as u64;
         if self.next.len() > 1 {
             self.listed.sort_unstable_by_key(|listed| listed.doc);
         }
-    }
-
-    /// Reads the longer lists' postings of `docs` (in order, after those read before) alone: they
-    /// are asked next.
-    fn read_of(&mut self, lists: &TermLists, docs: &[DocId]) {
-        let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {
-            return;
-        };
-        debug_assert!(first >= self.end);
-        (self.start, self.end) = (first, last + 1);
-        self.at = 0;
-        self.listed.clear();
-        for (at, next) in self.next.iter_mut().enumerate() {
-            if *next > last {
-                continue;
-            }
-            let listed = &mut self.listed;
-            let before = &mut self.positions_before[at];
-            let read = listed.len();
-            let left = &docs[docs.partition_point(|&doc| doc < *next)..];
-            *next = lists.long[at].read_postings_of(
-                at,
-                &mut self.places[at],
-                left,
-                &mut self.buffers,
-                |doc, positions_before, freq| {
-                    if listed.len() == read {
-                        *before = positions_before;
-                    }
-                    listed.push(ListedDoc {
-                        doc,
-                        list: at as u32,
-                        positions_before: u32::try_from(positions_before - *before)
-                            .expect("fewer positions than fit in 32 bits in a few docs"),
-                        freq,
-                    })
-                },
-            );
-        }
-        self.sort_listed();
     }
 
     /// The longer lists' postings at the doc asked.
@@ -616,13 +538,13 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
-    use super::{gallop, window_of, DocUnion, PositionsOf, TermLists, MAX_WINDOW, MIN_WINDOW};
+    use super::{gallop, window_of, DocUnion, TermLists, MAX_WINDOW, MIN_WINDOW};
     use crate::collector::Count;
     use crate::directory::failing_directory::FailingDirectory;
     use crate::docset::{DocSet, TERMINATED};
     use crate::index::InvertedIndexReader;
     use crate::postings::{Postings, TermInfo};
-    use crate::query::union::SimpleUnion;
+    use crate::query::union::{PositionsOf, SimpleUnion};
     use crate::query::RegexPhraseQuery;
     use crate::schema::{
         Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, STRING, TEXT,
@@ -842,14 +764,13 @@ mod tests {
                 .collect();
             docs.dedup();
             for batch in docs.chunks(rng.random_range(1..300)) {
-                places.read(batch);
-                for &doc in batch {
-                    let (mut a, mut b) = (Vec::new(), vec![1]);
+                assert!(places.read(batch, &|| false));
+                for (at, &doc) in batch.iter().enumerate() {
+                    let mut want = Vec::new();
                     if whole.holds(doc) {
-                        whole.positions(&mut a);
+                        whole.positions(&mut want);
                     }
-                    places.positions(doc, &mut b);
-                    assert_eq!(b, a, "round {round} doc {doc}");
+                    assert_eq!(places.positions(at), want, "round {round} doc {doc}");
                 }
             }
         }

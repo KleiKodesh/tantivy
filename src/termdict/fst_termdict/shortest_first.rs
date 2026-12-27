@@ -390,6 +390,8 @@ where
                 }));
             matches.extend(part.matches);
         }
+        // (a step's number is 32 bits; 12 bytes each, so 4 billion are 48 GB)
+        debug_assert!(self.steps.len() < START as usize);
         NODES_WALKED.fetch_add(self.level.len() as u64, Ordering::Relaxed);
         matches.sort_unstable_by_key(|found| found.ord);
         Some(matches)

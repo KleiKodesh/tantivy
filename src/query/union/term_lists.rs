@@ -327,7 +327,7 @@ fn split(reads: usize) -> bool {
     reads >= PARALLEL_READS && on_a_pool()
 }
 
-fn on_a_pool() -> bool {
+pub(super) fn on_a_pool() -> bool {
     rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1
 }
 
@@ -1023,48 +1023,94 @@ impl LongList {
         })
     }
 
-    /// As [`read_postings`](Self::read_postings), with only those of `docs` (in order) the list
-    /// holds. Only the blocks that may hold one are decoded. Returns a doc none of the list's left
-    /// is before.
-    pub(super) fn read_postings_of(
+    /// Calls `found` with the place in `docs` (in order, after those asked before) of each doc the
+    /// list holds and its positions there, and moves `place` on past `docs`. The list's blocks and
+    /// `docs` are gone through side by side. Only the blocks that may hold one of `docs` are
+    /// decoded, and the frequencies of those that do. Nothing is found in a list written without
+    /// positions.
+    pub(super) fn read_positions_of(
         &self,
-        at: usize,
-        place: &mut BlockPlace,
-        mut docs: &[DocId],
-        buffers: &mut BlockBuffers,
-        mut each: impl FnMut(DocId, u64, u32),
-    ) -> DocId {
-        let has_positions = self.written == IndexRecordOption::WithFreqsAndPositions;
-        let mut next = 0;
-        while let Some(&first) = docs.first() {
+        place: &mut ListPlace,
+        docs: &[DocId],
+        buffers: &mut ListBuffers,
+        mut found: impl FnMut(usize, DocPositions),
+    ) {
+        if self.written != IndexRecordOption::WithFreqsAndPositions {
+            return;
+        }
+        let ListBuffers {
+            docs: block,
+            freqs,
+            positions,
+            postings,
+        } = buffers;
+        let ListPlace {
+            next,
+            block: place,
+            positions: positions_place,
+        } = place;
+        let mut at = docs.partition_point(|&doc| doc < *next);
+        while let Some(&first) = docs.get(at) {
             self.seek_block(place, first);
             let last = self.last_doc(place.block);
-            let (block, freqs) = buffers.block(at, self, place);
-            let block = (block, block.output_array());
-            let here = docs.partition_point(|&doc| doc <= last);
-            let (mut position, mut from) = (place.positions_before, 0);
-            for &doc in &docs[..here] {
+            // (the last block: both at once)
+            let mut has_freqs = place.block >= self.full_blocks();
+            self.decode(place, block, has_freqs.then_some(&mut *freqs));
+            *postings += block.output_len as u64;
+            let block = block.output_array();
+            let (mut in_block, mut counted) = (0, 0);
+            let mut before = place.positions_before;
+            while let Some(&doc) = docs.get(at).filter(|&&doc| doc <= last) {
+                in_block = gallop(block, in_block, |&listed| listed < doc);
                 // (the last block is padded with TERMINATED)
-                let found = block.0.seek_within_block(doc);
-                if has_positions {
-                    position += freqs[from..found]
-                        .iter()
-                        .copied()
-                        .map(u64::from)
-                        .sum::<u64>();
-                    from = found;
+                let listed = block.get(in_block).copied().unwrap_or(TERMINATED);
+                *next = listed;
+                if listed == TERMINATED {
+                    return;
                 }
-                // (past the list's last doc)
-                next = block.1.get(found).copied().unwrap_or(TERMINATED);
-                if next == doc {
-                    let freq = freqs.get(found).copied().unwrap_or(1);
-                    each(doc, if has_positions { position } else { 0 }, freq);
-                    next = block.1.get(found + 1).copied().unwrap_or(doc + 1);
+                if listed > doc {
+                    at = gallop(docs, at, |&doc| doc < listed);
+                    continue;
                 }
+                if !has_freqs {
+                    self.decode_freqs(place, freqs);
+                    has_freqs = true;
+                }
+                let freqs = freqs.output_array();
+                let passed = freqs[counted..in_block].iter();
+                before += passed.map(|&freq| u64::from(freq)).sum::<u64>();
+                counted = in_block;
+                found(
+                    at,
+                    DocPositions {
+                        list: self,
+                        place: &mut *positions_place,
+                        buffers: &mut *positions,
+                        before,
+                        freq: freqs[in_block],
+                    },
+                );
+                at += 1;
+                in_block += 1;
+                *next = block.get(in_block).copied().unwrap_or(doc + 1);
             }
-            docs = &docs[here..];
         }
-        next
+    }
+
+    /// Decodes the frequencies of the block at `place`, one of the full ones.
+    fn decode_freqs(&self, place: &BlockPlace, freqs: &mut BlockDecoder) {
+        let (_, info) = read_skip_entry(self.entry(place.block), self.written);
+        if let BlockInfo::BitPacked {
+            doc_num_bits,
+            strict_delta_encoded,
+            tf_num_bits,
+            ..
+        } = info
+        {
+            let start = place.byte_offset as usize + compressed_block_size(doc_num_bits);
+            let data = &self.blocks.as_slice()[start..];
+            freqs.uncompress_block_unsorted(data, tf_num_bits, strict_delta_encoded);
+        }
     }
 
     /// The docs in `from..end` of the decoded block at `place`: the first, and one past the last.
@@ -1105,6 +1151,81 @@ impl LongList {
     }
 }
 
+/// Where [`PositionsOf`](super::PositionsOf) is in a list.
+pub(super) struct ListPlace {
+    /// None of the list's docs not read yet is before this one.
+    next: DocId,
+    block: BlockPlace,
+    positions: PositionPlace,
+}
+
+impl ListPlace {
+    /// At its first doc.
+    pub(super) fn first_of(list: &LongList) -> ListPlace {
+        ListPlace {
+            next: list.first_doc,
+            block: list.first_place,
+            positions: PositionPlace::default(),
+        }
+    }
+}
+
+/// Decode buffers for lists read one after the other ([`LongList::read_positions_of`]).
+pub(super) struct ListBuffers {
+    docs: BlockDecoder,
+    freqs: BlockDecoder,
+    positions: PositionBuffers,
+    /// The postings of the blocks decoded.
+    pub(super) postings: u64,
+}
+
+impl Default for ListBuffers {
+    fn default() -> ListBuffers {
+        ListBuffers {
+            docs: BlockDecoder::default(),
+            freqs: BlockDecoder::default(),
+            positions: PositionBuffers::new(1),
+            postings: 0,
+        }
+    }
+}
+
+impl ListBuffers {
+    /// Before each list: what is held is another's.
+    pub(super) fn start_list(&mut self) {
+        self.positions.forget();
+    }
+}
+
+/// The positions of a doc of a list.
+pub(super) struct DocPositions<'a> {
+    list: &'a LongList,
+    place: &'a mut PositionPlace,
+    buffers: &'a mut PositionBuffers,
+    before: u64,
+    freq: u32,
+}
+
+impl DocPositions<'_> {
+    pub(super) fn append_to(self, output: &mut Vec<u32>) {
+        let DocPositions {
+            list,
+            place,
+            buffers,
+            before,
+            freq,
+        } = self;
+        buffers.append(list, 0, place, before, freq, 0, output);
+    }
+}
+
+/// A block of a list's positions, and where it starts: the last one read.
+#[derive(Clone, Copy, Default)]
+struct PositionPlace {
+    block: u32,
+    byte_offset: u32,
+}
+
 /// Decoded blocks of positions a [`PositionReader`] holds.
 const POSITION_BLOCKS: usize = 8;
 
@@ -1112,22 +1233,16 @@ const POSITION_BLOCKS: usize = 8;
 /// blocks: a doc after the last one asked is often in the same block, for the few lists that hold
 /// most of the docs.
 pub(super) struct PositionReader {
-    /// Per list, a block of its positions and where that starts: the last one read.
-    places: Box<[(u32, u32)]>,
-    /// The list and the block each buffer holds.
-    held: [(u32, u32); POSITION_BLOCKS],
-    buffers: Box<[BlockDecoder]>,
-    /// The buffer that is filled next.
-    turn: usize,
+    /// Per list.
+    places: Box<[PositionPlace]>,
+    buffers: PositionBuffers,
 }
 
 impl PositionReader {
     pub(super) fn new(lists: &TermLists) -> PositionReader {
         PositionReader {
-            places: vec![(0, 0); lists.long.len()].into_boxed_slice(),
-            held: [(u32::MAX, u32::MAX); POSITION_BLOCKS],
-            buffers: vec![BlockDecoder::default(); POSITION_BLOCKS].into_boxed_slice(),
-            turn: 0,
+            places: vec![PositionPlace::default(); lists.long.len()].into_boxed_slice(),
+            buffers: PositionBuffers::new(POSITION_BLOCKS),
         }
     }
 
@@ -1142,7 +1257,48 @@ impl PositionReader {
         offset: u32,
         output: &mut Vec<u32>,
     ) {
-        let mut bytes = lists.long[at as usize].positions.as_slice();
+        let list = &lists.long[at as usize];
+        let place = &mut self.places[at as usize];
+        self.buffers
+            .append(list, at, place, before, freq, offset, output);
+    }
+}
+
+/// Decoded blocks of positions.
+struct PositionBuffers {
+    /// The list and the block each buffer holds.
+    held: Box<[(u32, u32)]>,
+    buffers: Box<[BlockDecoder]>,
+    /// The buffer that is filled next.
+    turn: usize,
+}
+
+impl PositionBuffers {
+    fn new(blocks: usize) -> PositionBuffers {
+        PositionBuffers {
+            held: vec![(u32::MAX, u32::MAX); blocks].into_boxed_slice(),
+            buffers: vec![BlockDecoder::default(); blocks].into_boxed_slice(),
+            turn: 0,
+        }
+    }
+
+    fn forget(&mut self) {
+        self.held.fill((u32::MAX, u32::MAX));
+    }
+
+    /// See [`PositionReader::append`]. `at`: the number of `list`.
+    #[allow(clippy::too_many_arguments)]
+    fn append(
+        &mut self,
+        list: &LongList,
+        at: u32,
+        place: &mut PositionPlace,
+        before: u64,
+        freq: u32,
+        offset: u32,
+        output: &mut Vec<u32>,
+    ) {
+        let mut bytes = list.positions.as_slice();
         if bytes.is_empty() {
             return; // no positions: not asked, or not in the index
         }
@@ -1156,7 +1312,9 @@ impl PositionReader {
         let mut position = offset;
         while left > 0 {
             let part = left.min(COMPRESSION_BLOCK_SIZE - first);
-            let decoded = self.block(at, block, widths, positions).output_array();
+            let decoded = self
+                .block(at, place, block, widths, positions)
+                .output_array();
             output.extend(decoded[first..first + part].iter().map(|&delta| {
                 position += delta;
                 position
@@ -1168,20 +1326,27 @@ impl PositionReader {
     }
 
     /// Block `block` of the positions of list `at`, decoded.
-    fn block(&mut self, at: u32, block: u32, widths: &[u8], positions: &[u8]) -> &BlockDecoder {
+    fn block(
+        &mut self,
+        at: u32,
+        place: &mut PositionPlace,
+        block: u32,
+        widths: &[u8],
+        positions: &[u8],
+    ) -> &BlockDecoder {
         if let Some(held) = self.held.iter().position(|&held| held == (at, block)) {
             return &self.buffers[held];
         }
-        let place = &mut self.places[at as usize];
-        if place.0 > block {
-            *place = (0, 0); // a doc asked again
+        if place.block > block {
+            *place = PositionPlace::default(); // a doc asked again
         }
-        let passed = &widths[place.0 as usize..block as usize];
+        let passed = &widths[place.block as usize..block as usize];
         let bits: usize = passed.iter().map(|&width| usize::from(width)).sum();
-        *place = (block, place.1 + (bits * COMPRESSION_BLOCK_SIZE / 8) as u32);
-        let data = &positions[place.1 as usize..];
+        place.block = block;
+        place.byte_offset += (bits * COMPRESSION_BLOCK_SIZE / 8) as u32;
+        let data = &positions[place.byte_offset as usize..];
         let turn = self.turn;
-        self.turn = (turn + 1) % POSITION_BLOCKS;
+        self.turn = (turn + 1) % self.buffers.len();
         self.held[turn] = (at, block);
         let buffer = &mut self.buffers[turn];
         match widths.get(block as usize) {

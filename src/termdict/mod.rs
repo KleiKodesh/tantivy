@@ -128,11 +128,19 @@ impl TermDictionary {
         self.0.ord_to_term(ord, bytes)
     }
 
-    // this isn't used, and has different prototype in Fst and SSTable
-    // Returns the number of terms in the dictionary.
-    // pub fn term_info_from_ord(&self, term_ord: TermOrdinal) -> TermInfo {
-    // self.0.term_info_from_ord(term_ord)
-    // }
+    /// The info of the term with the ordinal `ord` ([`ord_to_term`](Self::ord_to_term)), read
+    /// without looking the term up. `None` if there is no such term.
+    #[cfg(not(feature = "quickwit"))]
+    pub fn term_info_from_ord(&self, ord: TermOrdinal) -> io::Result<Option<TermInfo>> {
+        Ok((ord < self.0.num_terms() as u64).then(|| self.0.term_info_from_ord(ord)))
+    }
+
+    /// The info of the term with the ordinal `ord` ([`ord_to_term`](Self::ord_to_term)). `None` if
+    /// there is no such term.
+    #[cfg(feature = "quickwit")]
+    pub fn term_info_from_ord(&self, ord: TermOrdinal) -> io::Result<Option<TermInfo>> {
+        self.0.term_info_from_ord(ord)
+    }
 
     /// Lookups the value corresponding to the key.
     pub fn get<K: AsRef<[u8]>>(&self, key: K) -> io::Result<Option<TermInfo>> {

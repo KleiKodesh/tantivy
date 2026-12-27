@@ -1,11 +1,13 @@
 mod buffered_union;
 mod doc_union;
+mod positions_of;
 #[cfg(any(test, feature = "jitexpr"))]
 mod simple_union;
 mod term_lists;
 
 pub use buffered_union::BufferedUnionScorer;
-pub use doc_union::{DocUnion, PositionsOf};
+pub use doc_union::DocUnion;
+pub use positions_of::PositionsOf;
 #[cfg(any(test, feature = "jitexpr"))]
 pub use simple_union::SimpleUnion;
 pub use term_lists::TermLists;

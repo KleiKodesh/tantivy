@@ -430,10 +430,12 @@ where
     ///
     /// When the cap leaves out a matching term, an attached
     /// [`MatchedTermsSink`] is marked truncated
-    /// ([`MatchedTermsSink::is_truncated`]). Without a rank nothing extra is
-    /// walked unless the cap is filled exactly at the end of a length level; then the walk
-    /// searches depth first for one more match (stopping at the first; when
-    /// none exists it may visit the rest of the matching subtree).
+    /// ([`MatchedTermsSink::is_truncated`]). Without a rank the walk ends with the length level
+    /// that fills the cap. Where that level fills it exactly, one more match is searched depth
+    /// first (stopping at the first; when none exists this may visit the rest of the matching
+    /// subtree), and in a scope ([`set_term_scope`](Self::set_term_scope)) the walk goes on up to
+    /// one there. A walk that holds many beginnings of terms and has met few terms also streams the
+    /// dictionary once, up to the cap, to see whether all matches fit it.
     pub fn set_max_expansions(&mut self, cap: usize) {
         self.segment_terms.clear();
         self.max_expansions = Some(cap);
@@ -508,7 +510,7 @@ where
     }
 
     /// Every match as slots when there are fewer slots than `cap`, by a plain
-    /// depth-first stream of each dictionary (no level's nodes held); None
+    /// depth-first stream of each dictionary (it holds no nodes of its own); None
     /// as soon as the cap is reached (the shortest-first walk then decides
     /// which slots are kept). With fewer than `cap` slots every match is kept
     /// whatever the order, so the result is the shortest-first walk's set
@@ -574,7 +576,11 @@ where
         let mut truncated = false;
         let mut may_stream = true;
         let mut walked = Walked(0);
-        loop {
+        let is_cancelled = || {
+            let cancel = self.cancel.as_ref();
+            cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        };
+        'walk: loop {
             // The first class with all the slots the ones before it leave (these may still take
             // more of them): what is left of it, and the classes after it, get none.
             let mut room = cap;
@@ -599,7 +605,9 @@ where
                 }
             } else {
                 let width = walks.iter().map(|walk| walk.width()).sum::<usize>();
-                let is_sparse = walked.0.saturating_mul(SPARSE_WALK) < width as u64;
+                // (those the cap counts: in a scope most of the terms met may have no document)
+                let met = classes.values().map(|slots| slots.forms).sum::<usize>();
+                let is_sparse = met.saturating_mul(SPARSE_WALK) < width;
                 if may_stream && width > STREAM_FROM && is_sparse {
                     may_stream = false;
                     if let Some(all) = self.all_under_cap(indexes, &dicts, cap, scopes)? {
@@ -615,7 +623,11 @@ where
                 };
                 is_over = false;
                 walked.0 += terms.len() as u64;
-                for (key, info, class) in terms {
+                for (n, (key, info, class)) in terms.into_iter().enumerate() {
+                    // (in a scope each term's postings are read)
+                    if scopes.is_some() && n % 256 == 0 && is_cancelled() {
+                        break 'walk;
+                    }
                     if in_scope(scopes, indexes, at as u32, &info)? {
                         level.entry(class).or_default().push((key, info, at as u32));
                     }
@@ -1151,9 +1163,9 @@ type FormSlots = rustc_hash::FxHashMap<Vec<u8>, (u32, usize, StrippedGroup)>;
 const PARALLEL_WALK_MIN_TERMS: usize = if cfg!(test) { 2 } else { 200_000 };
 
 /// A shortest-first walk that holds more beginnings of terms than this, and has met fewer than one
-/// term for [`SPARSE_WALK`] of them, first asks a plain stream whether all terms fit the cap.
+/// slot for [`SPARSE_WALK`] of them, first asks a plain stream whether all terms fit the cap.
 const STREAM_FROM: usize = if cfg!(test) { 8 } else { 1 << 14 };
-const SPARSE_WALK: u64 = 64;
+const SPARSE_WALK: usize = 64;
 
 /// The slots of one class in a shortest-first walk.
 #[derive(Default)]
