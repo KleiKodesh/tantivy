@@ -2,6 +2,7 @@
 //! their union.
 
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -43,6 +44,20 @@ fn decoded_below(max_doc: DocId) -> u32 {
 /// How often lists were opened in this process ([`TermLists::opened`]).
 static OPENED: AtomicUsize = AtomicUsize::new(0);
 
+/// See [`TermLists::postings_read`].
+static POSTINGS_READ: AtomicU64 = AtomicU64::new(0);
+
+/// The postings one reader read, added to what [`TermLists::postings_read`] tells when it is
+/// dropped: threads that read at once do not meet at the shared count for every block.
+#[derive(Default)]
+pub(super) struct PostingsRead(pub(super) u64);
+
+impl Drop for PostingsRead {
+    fn drop(&mut self) {
+        POSTINGS_READ.fetch_add(self.0, Ordering::Relaxed);
+    }
+}
+
 /// The posting lists of several terms in one segment, read when they are opened and shared by
 /// every [`DocUnion`](super::DocUnion) over them, on any thread.
 ///
@@ -60,6 +75,8 @@ static OPENED: AtomicUsize = AtomicUsize::new(0);
 /// Whatever can fail to read fails when the lists are opened.
 pub struct TermLists {
     pub(super) max_doc: DocId,
+    /// Only docs before this one are in the union ([`TermLists::open_within`]).
+    pub(super) end: DocId,
     /// The summed doc counts of the terms.
     pub(super) docs: u64,
     /// The option the lists were asked with.
@@ -71,8 +88,9 @@ pub struct TermLists {
     /// The docs of the first so many of `long` are in `decoded`: cursors read them only for the
     /// terms of a doc.
     pub(super) long_decoded: usize,
-    /// The docs of every list not in `long[long_decoded..]`.
-    pub(super) decoded: DecodedDocs,
+    /// The docs of every list not in `long[long_decoded..]`. None: opened for the positions alone
+    /// ([`TermLists::open_places`]).
+    pub(super) decoded: Option<DecodedDocs>,
     /// The lists shorter than one block by term. None when docs alone were asked.
     pub(super) short_terms: Option<ShortTerms>,
 }
@@ -85,45 +103,119 @@ impl TermLists {
         option: IndexRecordOption,
         max_doc: DocId,
     ) -> io::Result<TermLists> {
+        Self::open_within(inverted, infos, option, max_doc, 0..max_doc)
+    }
+
+    /// As [`open`](Self::open), for a reader of `docs` alone: the union has no other doc. Of each
+    /// list only the blocks there are read (its skip data says which), and a list without a doc
+    /// there is left out, so thousands of terms cost what they have in those docs, not in the
+    /// segment. (The doc counts stay those of the whole lists.)
+    pub fn open_within(
+        inverted: &InvertedIndexReader,
+        infos: &[TermInfo],
+        option: IndexRecordOption,
+        max_doc: DocId,
+        docs: Range<DocId>,
+    ) -> io::Result<TermLists> {
+        Self::open_lists(inverted, infos, option, max_doc, docs, true)
+    }
+
+    /// As [`open_within`](Self::open_within), with positions, for a
+    /// [`PositionsOf`](super::PositionsOf) alone: which docs the union has is not read.
+    pub fn open_places(
+        inverted: &InvertedIndexReader,
+        infos: &[TermInfo],
+        max_doc: DocId,
+        docs: Range<DocId>,
+    ) -> io::Result<TermLists> {
+        let option = IndexRecordOption::WithFreqsAndPositions;
+        Self::open_lists(inverted, infos, option, max_doc, docs, false)
+    }
+
+    fn open_lists(
+        inverted: &InvertedIndexReader,
+        infos: &[TermInfo],
+        option: IndexRecordOption,
+        max_doc: DocId,
+        docs: Range<DocId>,
+        with_docs: bool,
+    ) -> io::Result<TermLists> {
         OPENED.fetch_add(1, Ordering::Relaxed);
+        let docs = docs.start..docs.end.min(max_doc);
+        let is_whole = docs.start == 0 && docs.end == max_doc;
         let decoded_below = decoded_below(max_doc);
         let (mut decoded, mut long): (Vec<&TermInfo>, Vec<&TermInfo>) =
             infos.iter().partition(|info| info.doc_freq < decoded_below);
         long.sort_by_key(|info| info.doc_freq);
-        let mut long_decoded = 0;
+        // The lists of `infos` a cursor reads. `at_doc`: each on its first doc, those without one in
+        // `docs` left out.
+        let open = |infos: &[&TermInfo], at_doc: bool| -> io::Result<Vec<LongList>> {
+            let lists = in_parts(infos, infos.len(), |part| {
+                let mut read = PostingsRead::default();
+                let mut lists = Vec::with_capacity(part.len());
+                for info in part {
+                    let mut list = LongList::open(inverted.read_undecoded(info, option)?)?;
+                    if at_doc {
+                        list.read_first_doc(docs.start, &mut read);
+                    }
+                    if list.first_doc < docs.end {
+                        lists.push(list);
+                    }
+                }
+                Ok(lists)
+            })?;
+            Ok(lists.into_iter().flatten().collect())
+        };
+        let mut middling: Vec<LongList> = Vec::new();
         let mut short_docs = Vec::new();
         let mut short_terms = None;
         if option != IndexRecordOption::Basic {
-            let (short, mut middling): (Vec<&TermInfo>, Vec<&TermInfo>) = decoded
+            let (mut short, mut others): (Vec<&TermInfo>, Vec<&TermInfo>) = decoded
                 .into_iter()
                 .partition(|info| (info.doc_freq as usize) < COMPRESSION_BLOCK_SIZE);
-            short_docs =
-                in_parts(&short, blocks(&short), |part| read_docs(inverted, part))?.concat();
-            short_terms = Some(ShortTerms::open(inverted, &short, &short_docs, option)?);
-            middling.sort_by_key(|info| info.doc_freq);
-            long_decoded = middling.len();
-            decoded = middling.clone();
-            middling.append(&mut long);
-            long = middling;
+            let whole = 0..max_doc;
+            short_docs = in_parts(&short, blocks(&short), |part| {
+                read_docs(inverted, part, &whole)
+            })?
+            .concat();
+            if !is_whole {
+                drop_outside(&mut short, &mut short_docs, &docs);
+            }
+            short_terms = Some(ShortTerms::open(
+                inverted,
+                &short,
+                &short_docs,
+                option,
+                &docs,
+            )?);
+            short_docs.retain(|doc| docs.contains(doc));
+            others.sort_by_key(|info| info.doc_freq);
+            // (reading their docs tells the first of each: no block is decoded for that alone)
+            middling = open(&others, !with_docs && !is_whole)?;
+            decoded = others;
         }
-        let decoded = DecodedDocs::read(inverted, short_docs, &decoded, max_doc)?;
-        let long = in_parts(&long, long.len(), |part| {
-            part.iter()
-                .map(|info| -> io::Result<LongList> {
-                    let mut list = LongList::open(inverted.read_undecoded(info, option)?)?;
-                    if info.doc_freq >= decoded_below {
-                        list.read_first_doc();
-                    }
-                    Ok(list)
-                })
-                .collect()
-        })?;
+        let decoded = match with_docs {
+            true => {
+                let (decoded, firsts) =
+                    DecodedDocs::read(inverted, short_docs, &decoded, max_doc, &docs)?;
+                for (list, first) in middling.iter_mut().zip(firsts) {
+                    list.first_doc = first;
+                    list.seek_first_place(docs.start);
+                }
+                middling.retain(|list| list.first_doc < docs.end);
+                Some(decoded)
+            }
+            false => None,
+        };
+        let long_decoded = middling.len();
+        let lists = middling.into_iter().chain(open(&long, true)?);
         Ok(TermLists {
             max_doc,
+            end: docs.end,
             docs: infos.iter().map(|info| u64::from(info.doc_freq)).sum(),
             option,
             largest: infos.iter().map(|info| info.doc_freq).max().unwrap_or(0),
-            long: long.into_iter().flatten().collect(),
+            long: lists.collect(),
             long_decoded,
             decoded,
             short_terms,
@@ -137,6 +229,18 @@ impl TermLists {
         terms: &[S],
         option: IndexRecordOption,
     ) -> crate::Result<Option<TermLists>> {
+        Self::of_terms_within(segment, field, terms, option, 0..segment.max_doc())
+    }
+
+    /// As [`of_terms`](Self::of_terms), for a reader of `docs` alone
+    /// ([`open_within`](Self::open_within)).
+    pub fn of_terms_within<S: AsRef<str>>(
+        segment: &SegmentReader,
+        field: Field,
+        terms: &[S],
+        option: IndexRecordOption,
+        docs: Range<DocId>,
+    ) -> crate::Result<Option<TermLists>> {
         let inverted = segment.inverted_index(field)?;
         let mut infos = Vec::with_capacity(terms.len());
         for term in terms {
@@ -145,11 +249,12 @@ impl TermLists {
         if infos.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Self::open(
+        Ok(Some(Self::open_within(
             &inverted,
             &infos,
             option,
             segment.max_doc(),
+            docs,
         )?))
     }
 
@@ -158,6 +263,30 @@ impl TermLists {
     #[doc(hidden)]
     pub fn opened() -> usize {
         OPENED.load(Ordering::Relaxed)
+    }
+
+    /// The postings (term and doc) read so far in this process, for tests: every one of a block
+    /// each time the block is decoded, and once more each one put in doc order to tell a doc's
+    /// terms. A reader's are added when it is dropped. Not counted: a list shorter than one block
+    /// that is decoded again for its positions.
+    #[doc(hidden)]
+    pub fn postings_read() -> u64 {
+        POSTINGS_READ.load(Ordering::Relaxed)
+    }
+
+    /// The summed doc counts of the terms.
+    pub fn docs(&self) -> u64 {
+        self.docs
+    }
+
+    /// Whether they were opened with [`open_places`](Self::open_places).
+    pub fn is_places_alone(&self) -> bool {
+        self.decoded.is_none()
+    }
+
+    /// The lists of one block or more: what telling the terms of a doc passes over.
+    pub fn long_lists(&self) -> usize {
+        self.long.len()
     }
 
     /// The doc count of the most frequent of the terms.
@@ -198,7 +327,7 @@ fn split(reads: usize) -> bool {
     reads >= PARALLEL_READS && on_a_pool()
 }
 
-fn on_a_pool() -> bool {
+pub(super) fn on_a_pool() -> bool {
     rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1
 }
 
@@ -218,34 +347,79 @@ fn in_parts<T: Send>(
     }
 }
 
-/// Calls `each` with the docs of every block of `infos`, one list after the other, read with one
-/// reused reader.
+/// Drops the lists of `infos` without a doc in `within` and their docs (`docs`: the docs of
+/// `infos`, one list after the other).
+fn drop_outside(infos: &mut Vec<&TermInfo>, docs: &mut Vec<DocId>, within: &Range<DocId>) {
+    let (mut from, mut kept) = (0, 0);
+    infos.retain(|info| {
+        let list = from..from + info.doc_freq as usize;
+        from = list.end;
+        let is_kept = docs[list.clone()].iter().any(|doc| within.contains(doc));
+        if is_kept {
+            let to = kept;
+            kept += list.len();
+            docs.copy_within(list, to);
+        }
+        is_kept
+    });
+    docs.truncate(kept);
+}
+
+/// Calls `each` with the docs in `within` of every block of `infos`, one list after the other, read
+/// with one reused reader. Blocks before `within` are passed over by the skip data. Returns each
+/// list's first doc there (TERMINATED: none).
 fn read_blocks_of(
     inverted: &InvertedIndexReader,
     infos: &[&TermInfo],
+    within: &Range<DocId>,
     mut each: impl FnMut(&[DocId]),
-) -> io::Result<()> {
+) -> io::Result<Vec<DocId>> {
+    let mut firsts = Vec::with_capacity(infos.len());
     let Some((first, others)) = infos.split_first() else {
-        return Ok(());
+        return Ok(firsts);
     };
     let mut reader = inverted.read_block_postings_from_terminfo(first, IndexRecordOption::Basic)?;
     let mut others = others.iter();
+    let mut postings = PostingsRead::default();
     loop {
-        while !reader.docs().is_empty() {
-            each(reader.docs());
+        let mut first_doc = TERMINATED;
+        let mut from = match within.start {
+            0 => 0,
+            start => reader.seek(start),
+        };
+        while let Some(block) = reader.docs().get(from..).filter(|block| !block.is_empty()) {
+            postings.0 += block.len() as u64;
+            from = 0;
+            let is_last = block[block.len() - 1] >= within.end;
+            let inside = match is_last {
+                true => &block[..block.partition_point(|&doc| doc < within.end)],
+                false => block,
+            };
+            first_doc = first_doc.min(inside.first().copied().unwrap_or(TERMINATED));
+            each(inside);
+            if is_last {
+                break;
+            }
             reader.advance();
         }
+        firsts.push(first_doc);
         let Some(info) = others.next() else {
-            return Ok(());
+            return Ok(firsts);
         };
         inverted.reset_block_postings_from_terminfo(info, &mut reader)?;
     }
 }
 
-/// The docs of `infos`, one list after the other.
-fn read_docs(inverted: &InvertedIndexReader, infos: &[&TermInfo]) -> io::Result<Vec<DocId>> {
+/// The docs in `within` of `infos`, one list after the other.
+fn read_docs(
+    inverted: &InvertedIndexReader,
+    infos: &[&TermInfo],
+    within: &Range<DocId>,
+) -> io::Result<Vec<DocId>> {
     let mut docs = Vec::new();
-    read_blocks_of(inverted, infos, |block| docs.extend_from_slice(block))?;
+    read_blocks_of(inverted, infos, within, |block| {
+        docs.extend_from_slice(block)
+    })?;
     Ok(docs)
 }
 
@@ -281,22 +455,32 @@ impl Chunk {
 }
 
 impl DecodedDocs {
-    /// `known` docs and those of the lists of `infos`.
+    /// `known` docs and those in `within` of the lists of `infos`; and each list's first doc there
+    /// (TERMINATED: none).
     fn read(
         inverted: &InvertedIndexReader,
         mut known: Vec<DocId>,
         infos: &[&TermInfo],
         max_doc: DocId,
-    ) -> io::Result<DecodedDocs> {
+        within: &Range<DocId>,
+    ) -> io::Result<(DecodedDocs, Vec<DocId>)> {
         let listed: u64 = infos.iter().map(|info| u64::from(info.doc_freq)).sum();
         let reads = blocks(infos);
         if known.len() as u64 + listed <= u64::from(max_doc) / 128 {
-            for docs in in_parts(infos, reads, |part| read_docs(inverted, part))? {
+            let parts = in_parts(infos, reads, |part| {
+                let mut docs = Vec::new();
+                let each = |block: &[DocId]| docs.extend_from_slice(block);
+                let firsts = read_blocks_of(inverted, part, within, each)?;
+                Ok(vec![(docs, firsts)])
+            })?;
+            let mut firsts = Vec::with_capacity(infos.len());
+            for (docs, first) in parts.into_iter().flatten() {
                 known.extend(docs);
+                firsts.extend(first);
             }
             known.sort_unstable();
             known.dedup();
-            return Ok(DecodedDocs::of_sorted(&known, max_doc));
+            return Ok((DecodedDocs::of_sorted(&known, max_doc), firsts));
         }
         // Many docs need no sorting in a bit per doc of the segment, held until they are cut in
         // chunks.
@@ -315,11 +499,10 @@ impl DecodedDocs {
             }
         };
         set(&known);
-        in_parts(infos, reads, |part| {
-            read_blocks_of(inverted, part, &set)?;
-            Ok(Vec::<()>::new())
+        let firsts = in_parts(infos, reads, |part| {
+            read_blocks_of(inverted, part, within, &set)
         })?;
-        Ok(DecodedDocs::of_bits(&words))
+        Ok((DecodedDocs::of_bits(&words), firsts.concat()))
     }
 
     /// `docs` in order, each once.
@@ -472,7 +655,7 @@ pub(super) struct ShortTerms {
     lists: Box<[ShortList]>,
     /// The number of each list's first posting, and one past the last list's.
     starts: Box<[u32]>,
-    /// The postings in doc order: the doc in the high half, the posting's number in the low half.
+    /// The postings of the docs asked for ([`TermLists::open_within`]) in doc order: the doc in the high half, the posting's number in the low half.
     pub(super) by_doc: Box<[u64]>,
 }
 
@@ -489,6 +672,7 @@ impl ShortTerms {
         infos: &[&TermInfo],
         docs: &[DocId],
         option: IndexRecordOption,
+        within: &Range<DocId>,
     ) -> io::Result<ShortTerms> {
         let mut starts = Vec::with_capacity(infos.len() + 1);
         let mut start = 0;
@@ -509,6 +693,7 @@ impl ShortTerms {
             .collect::<io::Result<_>>()?;
         let mut by_doc: Box<[u64]> = (0u64..)
             .zip(docs)
+            .filter(|(_, doc)| within.contains(doc))
             .map(|(posting, &doc)| (u64::from(doc) << 32) | posting)
             .collect();
         if by_doc.len() >= PARALLEL_SORT && on_a_pool() {
@@ -574,8 +759,10 @@ pub(super) struct LongList {
     /// What the list was written with.
     written: IndexRecordOption,
     pub(super) doc_freq: u32,
-    /// Its first doc, or 0 when that was not read (its docs are in [`TermLists::decoded`]).
+    /// Its first doc (of those asked for, [`TermLists::open_within`]), or 0 when that was not read.
     pub(super) first_doc: DocId,
+    /// The block that doc is in.
+    pub(super) first_place: BlockPlace,
 }
 
 /// A cursor's place in a [`LongList`]: a block of it.
@@ -601,6 +788,8 @@ pub(super) struct BlockBuffers {
     held: Vec<(u32, u32)>,
     docs: Vec<BlockDecoder>,
     freqs: Vec<BlockDecoder>,
+    /// The postings of the blocks decoded, and those the cursor put in doc order.
+    pub(super) postings: PostingsRead,
     /// The blocks decoded.
     #[cfg(test)]
     pub(super) decoded: usize,
@@ -615,6 +804,7 @@ impl BlockBuffers {
             held: Vec::new(),
             docs: Vec::new(),
             freqs: Vec::new(),
+            postings: PostingsRead::default(),
             #[cfg(test)]
             decoded: 0,
         }
@@ -638,6 +828,7 @@ impl BlockBuffers {
             let freqs = self.freqs.get_mut(slot).filter(|_| has_freqs);
             list.decode(place, &mut self.docs[slot], freqs);
             self.held[slot] = block;
+            self.postings.0 += self.docs[slot].output_len as u64;
             #[cfg(test)]
             {
                 self.decoded += 1;
@@ -666,13 +857,25 @@ impl LongList {
             written,
             doc_freq: list.doc_freq,
             first_doc: 0,
+            first_place: BlockPlace::default(),
         })
     }
 
-    fn read_first_doc(&mut self) {
+    /// The first doc at or after `from`.
+    fn read_first_doc(&mut self, from: DocId, read: &mut PostingsRead) {
+        self.seek_first_place(from);
         let mut docs = BlockDecoder::default();
-        self.decode(&BlockPlace::default(), &mut docs, None);
-        self.first_doc = docs.output(0);
+        self.decode(&self.first_place, &mut docs, None);
+        read.0 += docs.output_len as u64;
+        // (the last block is padded with TERMINATED)
+        self.first_doc = docs.output(docs.seek_within_block(from));
+    }
+
+    /// The block the first doc at or after `from` is in, told by the skip data.
+    fn seek_first_place(&mut self, from: DocId) {
+        let mut place = BlockPlace::default();
+        self.seek_block(&mut place, from);
+        self.first_place = place;
     }
 
     fn full_blocks(&self) -> u32 {
@@ -820,6 +1023,96 @@ impl LongList {
         })
     }
 
+    /// Calls `found` with the place in `docs` (in order, after those asked before) of each doc the
+    /// list holds and its positions there, and moves `place` on past `docs`. The list's blocks and
+    /// `docs` are gone through side by side. Only the blocks that may hold one of `docs` are
+    /// decoded, and the frequencies of those that do. Nothing is found in a list written without
+    /// positions.
+    pub(super) fn read_positions_of(
+        &self,
+        place: &mut ListPlace,
+        docs: &[DocId],
+        buffers: &mut ListBuffers,
+        mut found: impl FnMut(usize, DocPositions),
+    ) {
+        if self.written != IndexRecordOption::WithFreqsAndPositions {
+            return;
+        }
+        let ListBuffers {
+            docs: block,
+            freqs,
+            positions,
+            postings,
+        } = buffers;
+        let ListPlace {
+            next,
+            block: place,
+            positions: positions_place,
+        } = place;
+        let mut at = docs.partition_point(|&doc| doc < *next);
+        while let Some(&first) = docs.get(at) {
+            self.seek_block(place, first);
+            let last = self.last_doc(place.block);
+            // (the last block: both at once)
+            let mut has_freqs = place.block >= self.full_blocks();
+            self.decode(place, block, has_freqs.then_some(&mut *freqs));
+            *postings += block.output_len as u64;
+            let block = block.output_array();
+            let (mut in_block, mut counted) = (0, 0);
+            let mut before = place.positions_before;
+            while let Some(&doc) = docs.get(at).filter(|&&doc| doc <= last) {
+                in_block = gallop(block, in_block, |&listed| listed < doc);
+                // (the last block is padded with TERMINATED)
+                let listed = block.get(in_block).copied().unwrap_or(TERMINATED);
+                *next = listed;
+                if listed == TERMINATED {
+                    return;
+                }
+                if listed > doc {
+                    at = gallop(docs, at, |&doc| doc < listed);
+                    continue;
+                }
+                if !has_freqs {
+                    self.decode_freqs(place, freqs);
+                    has_freqs = true;
+                }
+                let freqs = freqs.output_array();
+                let passed = freqs[counted..in_block].iter();
+                before += passed.map(|&freq| u64::from(freq)).sum::<u64>();
+                counted = in_block;
+                found(
+                    at,
+                    DocPositions {
+                        list: self,
+                        place: &mut *positions_place,
+                        buffers: &mut *positions,
+                        before,
+                        freq: freqs[in_block],
+                    },
+                );
+                at += 1;
+                in_block += 1;
+                *next = block.get(in_block).copied().unwrap_or(doc + 1);
+            }
+        }
+    }
+
+    /// Decodes the frequencies of the block at `place`, one of the full ones.
+    fn decode_freqs(&self, place: &BlockPlace, freqs: &mut BlockDecoder) {
+        let (_, info) = read_skip_entry(self.entry(place.block), self.written);
+        if let BlockInfo::BitPacked {
+            doc_num_bits,
+            strict_delta_encoded,
+            tf_num_bits,
+            ..
+        } = info
+        {
+            let start = place.byte_offset as usize + compressed_block_size(doc_num_bits);
+            let data = &self.blocks.as_slice()[start..];
+            freqs.uncompress_block_unsorted(data, tf_num_bits, strict_delta_encoded);
+        }
+    }
+
     /// The docs in `from..end` of the decoded block at `place`: the first, and one past the last.
     fn part(
         &self,
@@ -858,6 +1151,81 @@ impl LongList {
     }
 }
 
+/// Where [`PositionsOf`](super::PositionsOf) is in a list.
+pub(super) struct ListPlace {
+    /// None of the list's docs not read yet is before this one.
+    next: DocId,
+    block: BlockPlace,
+    positions: PositionPlace,
+}
+
+impl ListPlace {
+    /// At its first doc.
+    pub(super) fn first_of(list: &LongList) -> ListPlace {
+        ListPlace {
+            next: list.first_doc,
+            block: list.first_place,
+            positions: PositionPlace::default(),
+        }
+    }
+}
+
+/// Decode buffers for lists read one after the other ([`LongList::read_positions_of`]).
+pub(super) struct ListBuffers {
+    docs: BlockDecoder,
+    freqs: BlockDecoder,
+    positions: PositionBuffers,
+    /// The postings of the blocks decoded.
+    pub(super) postings: u64,
+}
+
+impl Default for ListBuffers {
+    fn default() -> ListBuffers {
+        ListBuffers {
+            docs: BlockDecoder::default(),
+            freqs: BlockDecoder::default(),
+            positions: PositionBuffers::new(1),
+            postings: 0,
+        }
+    }
+}
+
+impl ListBuffers {
+    /// Before each list: what is held is another's.
+    pub(super) fn start_list(&mut self) {
+        self.positions.forget();
+    }
+}
+
+/// The positions of a doc of a list.
+pub(super) struct DocPositions<'a> {
+    list: &'a LongList,
+    place: &'a mut PositionPlace,
+    buffers: &'a mut PositionBuffers,
+    before: u64,
+    freq: u32,
+}
+
+impl DocPositions<'_> {
+    pub(super) fn append_to(self, output: &mut Vec<u32>) {
+        let DocPositions {
+            list,
+            place,
+            buffers,
+            before,
+            freq,
+        } = self;
+        buffers.append(list, 0, place, before, freq, 0, output);
+    }
+}
+
+/// A block of a list's positions, and where it starts: the last one read.
+#[derive(Clone, Copy, Default)]
+struct PositionPlace {
+    block: u32,
+    byte_offset: u32,
+}
+
 /// Decoded blocks of positions a [`PositionReader`] holds.
 const POSITION_BLOCKS: usize = 8;
 
@@ -865,22 +1233,16 @@ const POSITION_BLOCKS: usize = 8;
 /// blocks: a doc after the last one asked is often in the same block, for the few lists that hold
 /// most of the docs.
 pub(super) struct PositionReader {
-    /// Per list, a block of its positions and where that starts: the last one read.
-    places: Box<[(u32, u32)]>,
-    /// The list and the block each buffer holds.
-    held: [(u32, u32); POSITION_BLOCKS],
-    buffers: Box<[BlockDecoder]>,
-    /// The buffer that is filled next.
-    turn: usize,
+    /// Per list.
+    places: Box<[PositionPlace]>,
+    buffers: PositionBuffers,
 }
 
 impl PositionReader {
     pub(super) fn new(lists: &TermLists) -> PositionReader {
         PositionReader {
-            places: vec![(0, 0); lists.long.len()].into_boxed_slice(),
-            held: [(u32::MAX, u32::MAX); POSITION_BLOCKS],
-            buffers: vec![BlockDecoder::default(); POSITION_BLOCKS].into_boxed_slice(),
-            turn: 0,
+            places: vec![PositionPlace::default(); lists.long.len()].into_boxed_slice(),
+            buffers: PositionBuffers::new(POSITION_BLOCKS),
         }
     }
 
@@ -895,7 +1257,48 @@ impl PositionReader {
         offset: u32,
         output: &mut Vec<u32>,
     ) {
-        let mut bytes = lists.long[at as usize].positions.as_slice();
+        let list = &lists.long[at as usize];
+        let place = &mut self.places[at as usize];
+        self.buffers
+            .append(list, at, place, before, freq, offset, output);
+    }
+}
+
+/// Decoded blocks of positions.
+struct PositionBuffers {
+    /// The list and the block each buffer holds.
+    held: Box<[(u32, u32)]>,
+    buffers: Box<[BlockDecoder]>,
+    /// The buffer that is filled next.
+    turn: usize,
+}
+
+impl PositionBuffers {
+    fn new(blocks: usize) -> PositionBuffers {
+        PositionBuffers {
+            held: vec![(u32::MAX, u32::MAX); blocks].into_boxed_slice(),
+            buffers: vec![BlockDecoder::default(); blocks].into_boxed_slice(),
+            turn: 0,
+        }
+    }
+
+    fn forget(&mut self) {
+        self.held.fill((u32::MAX, u32::MAX));
+    }
+
+    /// See [`PositionReader::append`]. `at`: the number of `list`.
+    #[allow(clippy::too_many_arguments)]
+    fn append(
+        &mut self,
+        list: &LongList,
+        at: u32,
+        place: &mut PositionPlace,
+        before: u64,
+        freq: u32,
+        offset: u32,
+        output: &mut Vec<u32>,
+    ) {
+        let mut bytes = list.positions.as_slice();
         if bytes.is_empty() {
             return; // no positions: not asked, or not in the index
         }
@@ -909,7 +1312,9 @@ impl PositionReader {
         let mut position = offset;
         while left > 0 {
             let part = left.min(COMPRESSION_BLOCK_SIZE - first);
-            let decoded = self.block(at, block, widths, positions).output_array();
+            let decoded = self
+                .block(at, place, block, widths, positions)
+                .output_array();
             output.extend(decoded[first..first + part].iter().map(|&delta| {
                 position += delta;
                 position
@@ -921,20 +1326,27 @@ impl PositionReader {
     }
 
     /// Block `block` of the positions of list `at`, decoded.
-    fn block(&mut self, at: u32, block: u32, widths: &[u8], positions: &[u8]) -> &BlockDecoder {
+    fn block(
+        &mut self,
+        at: u32,
+        place: &mut PositionPlace,
+        block: u32,
+        widths: &[u8],
+        positions: &[u8],
+    ) -> &BlockDecoder {
         if let Some(held) = self.held.iter().position(|&held| held == (at, block)) {
             return &self.buffers[held];
         }
-        let place = &mut self.places[at as usize];
-        if place.0 > block {
-            *place = (0, 0); // a doc asked again
+        if place.block > block {
+            *place = PositionPlace::default(); // a doc asked again
         }
-        let passed = &widths[place.0 as usize..block as usize];
+        let passed = &widths[place.block as usize..block as usize];
         let bits: usize = passed.iter().map(|&width| usize::from(width)).sum();
-        *place = (block, place.1 + (bits * COMPRESSION_BLOCK_SIZE / 8) as u32);
-        let data = &positions[place.1 as usize..];
+        place.block = block;
+        place.byte_offset += (bits * COMPRESSION_BLOCK_SIZE / 8) as u32;
+        let data = &positions[place.byte_offset as usize..];
         let turn = self.turn;
-        self.turn = (turn + 1) % POSITION_BLOCKS;
+        self.turn = (turn + 1) % self.buffers.len();
         self.held[turn] = (at, block);
         let buffer = &mut self.buffers[turn];
         match widths.get(block as usize) {

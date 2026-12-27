@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use super::term_lists::DecodedDocs;
 use super::term_lists::{
     gallop, summed_docs, BlockBuffers, BlockPlace, LongList, PositionReader, ShortTerms,
 };
@@ -80,6 +81,11 @@ fn window_of(lists: usize, docs: u64, max_doc: DocId) -> u32 {
     (window.clamp(u64::from(MIN_WINDOW), u64::from(MAX_WINDOW)) as u32).next_power_of_two()
 }
 
+fn decoded_docs(lists: &TermLists) -> &DecodedDocs {
+    let decoded = lists.decoded.as_ref();
+    decoded.expect("lists opened for their positions alone have no docs to ask for")
+}
+
 impl DocUnion {
     /// The union of `lists`, on its first doc.
     pub fn new(lists: Arc<TermLists>) -> DocUnion {
@@ -113,8 +119,8 @@ impl DocUnion {
         let mut decoded_at = 0;
         let mut union = DocUnion {
             next: long.iter().map(|list| list.first_doc).collect(),
-            places: vec![BlockPlace::default(); long.len()].into_boxed_slice(),
-            next_decoded: lists.decoded.next(&mut decoded_at, 0),
+            places: long.iter().map(|list| list.first_place).collect(),
+            next_decoded: decoded_docs(&lists).next(&mut decoded_at, 0),
             decoded_at,
             buffers: BlockBuffers::new(long.len(), false),
             window,
@@ -152,13 +158,18 @@ impl DocUnion {
 
     fn pass_decoded(&mut self, target: DocId) {
         if self.next_decoded < target {
-            self.next_decoded = self.lists.decoded.next(&mut self.decoded_at, target);
+            self.next_decoded = decoded_docs(&self.lists).next(&mut self.decoded_at, target);
         }
     }
 
     /// Moves on to the first doc at or after `target`, a doc after the window that is read:
     /// nothing in between is read.
     fn pass_to(&mut self, target: DocId) -> DocId {
+        if target >= self.lists.end {
+            self.loaded = false;
+            self.doc = TERMINATED;
+            return TERMINATED;
+        }
         let read_window = self.loaded && self.dense && self.next.iter().any(|&next| next < target);
         self.loaded = false;
         self.pass_decoded(target);
@@ -179,7 +190,10 @@ impl DocUnion {
                 }
             }
         }
-        self.doc = self.next_listed();
+        self.doc = match self.next_listed() {
+            doc if doc < self.lists.end => doc,
+            _ => TERMINATED,
+        };
         self.doc
     }
 
@@ -204,14 +218,13 @@ impl DocUnion {
             }
         }
         if self.next_decoded < end {
-            let decoded = &self.lists.decoded;
-            decoded.add_to(start, &mut self.words);
+            decoded_docs(&self.lists).add_to(start, &mut self.words);
             self.pass_decoded(end);
         }
     }
 
     fn window_end(&self) -> DocId {
-        (self.start + self.window).min(self.lists.max_doc)
+        (self.start + self.window).min(self.lists.end)
     }
 
     /// The first doc at or after `target` in the window that is read.
@@ -284,7 +297,7 @@ impl DocSet for DocUnion {
         if self.doc >= target {
             return self.doc;
         }
-        if target >= self.lists.max_doc {
+        if target >= self.lists.end {
             self.doc = TERMINATED;
             return TERMINATED;
         }
@@ -391,7 +404,7 @@ impl TermsReader {
         let most = MAX_LISTED.max(LISTED_PER_LIST * lists.long.len() as u64);
         TermsReader {
             next: lists.long.iter().map(|list| list.first_doc).collect(),
-            places: vec![BlockPlace::default(); lists.long.len()].into_boxed_slice(),
+            places: lists.long.iter().map(|list| list.first_place).collect(),
             buffers: BlockBuffers::new(lists.long.len(), true),
             positions_before: vec![0; lists.long.len()].into_boxed_slice(),
             positions: PositionReader::new(lists),
@@ -421,7 +434,7 @@ impl TermsReader {
         let near = doc - self.start < self.max_span;
         let span = if near { self.max_span } else { self.min_span };
         self.start = doc;
-        self.end = doc.saturating_add(span).min(lists.max_doc);
+        self.end = doc.saturating_add(span).min(lists.end);
         self.at = 0;
         self.listed.clear();
         if near {
@@ -454,6 +467,8 @@ impl TermsReader {
                 );
             }
         }
+        // what was listed, one list after the other, in doc order
+        self.buffers.postings.0 += self.listed.len() as u64;
         if self.next.len() > 1 {
             self.listed.sort_unstable_by_key(|listed| listed.doc);
         }
@@ -529,7 +544,7 @@ mod tests {
     use crate::docset::{DocSet, TERMINATED};
     use crate::index::InvertedIndexReader;
     use crate::postings::{Postings, TermInfo};
-    use crate::query::union::SimpleUnion;
+    use crate::query::union::{PositionsOf, SimpleUnion};
     use crate::query::RegexPhraseQuery;
     use crate::schema::{
         Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, STRING, TEXT,
@@ -697,6 +712,66 @@ mod tests {
                     }
                 }
                 assert_eq!(got.advance(), TERMINATED);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists opened for some docs give the whole union's docs, frequencies and positions there and
+    /// no other doc; the positions asked for known docs, a batch at a time, are the union's too.
+    #[test]
+    fn a_part_of_the_docs_and_known_docs() -> crate::Result<()> {
+        let mut rng = StdRng::seed_from_u64(7);
+        let (index, field) = build(80, &mut rng, ALL)?;
+        let searcher = index.reader()?.searcher();
+        let inverted = searcher.segment_reader(0).inverted_index(field)?;
+        for round in 0..60 {
+            let count = [1, 5, 80][round % 3];
+            let mut terms: Vec<String> = (0..80).map(|i| format!("t{i}")).collect();
+            for i in 0..count {
+                terms.swap(i, rng.random_range(i..80));
+            }
+            let infos = infos(&inverted, field, &terms[..count]);
+            let start = rng.random_range(0..DOCS);
+            let end = start + rng.random_range(0..DOCS - start) + 1;
+            let mut whole = DocUnion::new(lists(&inverted, &infos, ALL, DOCS)?);
+            for option in [ALL, IndexRecordOption::Basic] {
+                let part =
+                    TermLists::open_within(&inverted, &infos, option, DOCS, start..end).unwrap();
+                let mut part = DocUnion::new(Arc::new(part));
+                let mut docs = DocUnion::new(lists(&inverted, &infos, option, DOCS)?);
+                docs.seek(start);
+                while docs.doc() < end {
+                    assert_eq!(part.doc(), docs.doc(), "round {round}");
+                    assert_eq!(part.term_freq(), docs.term_freq());
+                    if option == ALL && rng.random_ratio(1, 2) {
+                        let (mut a, mut b) = (Vec::new(), Vec::new());
+                        docs.positions(&mut a);
+                        part.positions(&mut b);
+                        assert_eq!(b, a, "round {round} doc {}", docs.doc());
+                    }
+                    let target = docs.doc() + rng.random_range(1..200);
+                    docs.seek(target);
+                    part.seek(target);
+                }
+                assert_eq!(part.doc(), TERMINATED, "round {round}");
+            }
+            let places = TermLists::open_places(&inverted, &infos, DOCS, start..end)?;
+            let mut places = PositionsOf::new(Arc::new(places));
+            let every = [1, 40, 700][round / 3 % 3];
+            let mut docs: Vec<DocId> = (start..end)
+                .filter(|_| rng.random_ratio(1, every))
+                .collect();
+            docs.dedup();
+            for batch in docs.chunks(rng.random_range(1..300)) {
+                assert!(places.read(batch, &|| false));
+                for (at, &doc) in batch.iter().enumerate() {
+                    let mut want = Vec::new();
+                    if whole.holds(doc) {
+                        whole.positions(&mut want);
+                    }
+                    assert_eq!(places.positions(at), want, "round {round} doc {doc}");
+                }
             }
         }
         Ok(())

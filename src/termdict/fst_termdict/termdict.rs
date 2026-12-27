@@ -191,19 +191,21 @@ impl TermDictionary {
 
     /// Walks the automaton's matches shortest first, one length level at a
     /// time (see [`ShortestFirstWalk`](super::shortest_first::ShortestFirstWalk)).
-    pub fn search_shortest_first<'a, A>(
+    pub(crate) fn search_shortest_first<'a, A>(
         &'a self,
         automaton: &'a A,
         zero_width: ZeroWidthChars,
+        class_of: Option<&'a crate::termdict::ClassOf>,
     ) -> super::shortest_first::ShortestFirstWalk<'a, A>
     where
-        A: Automaton,
-        A::State: Clone,
+        A: Automaton + Sync,
+        A::State: Clone + Send,
     {
         super::shortest_first::ShortestFirstWalk::new(
             self.fst_index.as_fst(),
             automaton,
             zero_width,
+            class_of,
         )
     }
 

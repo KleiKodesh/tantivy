@@ -44,7 +44,8 @@ pub use query_grammar::Occur;
 
 pub use self::all_query::{AllQuery, AllScorer, AllWeight};
 pub use self::automaton_weight::{
-    term_in_doc_ranges, AutomatonWeight, ExpansionRank, MatchedTermsSink, TermScope,
+    term_in_doc_ranges, AutomatonWeight, ExpansionClass, ExpansionRank, MatchedTermsSink,
+    ScopeRanges, TermScope,
 };
 pub use self::span_query::{ExactTermSource, SpanQuery, SpanTermSource};
 pub use self::bitset::BitSetDocSet;
@@ -75,7 +76,7 @@ pub use self::set_query::TermSetQuery;
 pub use self::term_query::TermQuery;
 pub(crate) use self::segment_memo::SegmentMemo;
 pub use self::segment_memo::SharedTermLists;
-pub use self::union::{BufferedUnionScorer, DocUnion, TermLists};
+pub use self::union::{BufferedUnionScorer, DocUnion, PositionsOf, TermLists};
 #[cfg(test)]
 pub use self::vec_docset::VecDocSet;
 pub use self::weight::Weight;

@@ -1,8 +1,8 @@
 use std::collections::hash_map::Entry;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tantivy_fst::Automaton;
@@ -13,7 +13,9 @@ use crate::postings::TermInfo;
 use crate::query::union::{DocUnion, TermLists};
 use crate::query::{ConstScorer, Explanation, Scorer, SegmentMemo, Weight};
 use crate::schema::{Field, IndexRecordOption};
-use crate::termdict::{TermDictionary, TermStreamer, WithoutKeys, ZeroWidthChars};
+use crate::termdict::{
+    ClassOf, ClassedLevel, TermDictionary, TermStreamer, WithoutKeys, ZeroWidthChars,
+};
 use crate::{DocId, DocSet, Score, TantivyError, TERMINATED};
 
 /// Collects the terms an [`AutomatonWeight`] matched in the term dictionary
@@ -39,7 +41,53 @@ pub struct MatchedTermsSink {
     taken: Arc<AtomicU64>,
 }
 
+/// See [`MatchedTermsSink::terms_walked`].
+static TERMS_WALKED: AtomicU64 = AtomicU64::new(0);
+
+/// See [`MatchedTermsSink::groups_settled`].
+static GROUPS_SETTLED: AtomicU64 = AtomicU64::new(0);
+
+/// See [`MatchedTermsSink::settling_postings`].
+static SETTLING_POSTINGS: AtomicU64 = AtomicU64::new(0);
+
+/// Terms a walk came to, added to [`TERMS_WALKED`] when it ends.
+struct Walked(u64);
+
+impl Drop for Walked {
+    fn drop(&mut self) {
+        TERMS_WALKED.fetch_add(self.0, Ordering::Relaxed);
+    }
+}
+
 impl MatchedTermsSink {
+    /// The matching terms the walks under a cap came to so far in this process, kept or not, for
+    /// tests.
+    #[doc(hidden)]
+    pub fn terms_walked() -> u64 {
+        TERMS_WALKED.load(Ordering::Relaxed)
+    }
+
+    /// The beginnings of terms (whole characters) the shortest-first walks came to so far in this
+    /// process, for tests and timing.
+    #[doc(hidden)]
+    pub fn nodes_walked() -> u64 {
+        crate::termdict::nodes_walked()
+    }
+
+    /// The groups of zero-width variants whose documents were read to settle a cap's cut so far in
+    /// this process, for tests and timing.
+    #[doc(hidden)]
+    pub fn groups_settled() -> u64 {
+        GROUPS_SETTLED.load(Ordering::Relaxed)
+    }
+
+    /// The postings of these groups so far in this process: what settling them reads at most (in a
+    /// scope less), for tests and timing.
+    #[doc(hidden)]
+    pub fn settling_postings() -> u64 {
+        SETTLING_POSTINGS.load(Ordering::Relaxed)
+    }
+
     /// Creates an empty sink.
     pub fn new() -> MatchedTermsSink {
         MatchedTermsSink::default()
@@ -119,14 +167,41 @@ impl fmt::Debug for MatchedTermsSink {
 /// edit distance of a fuzzy match). See [`AutomatonWeight::set_max_expansions`].
 pub type ExpansionRank = Arc<dyn Fn(&[u8]) -> u32 + Send + Sync>;
 
-/// The documents a capped expansion counts terms in (see
-/// [`AutomatonWeight::set_term_scope`]): for a segment, its doc ranges
-/// (inclusive, sorted, not overlapping), or None for the whole segment.
+/// The class of a matched term for expansion capping, told by how it begins: the terms of class 0
+/// first, then those of class 1, and so on; and whether every longer term that begins so is of that
+/// class too. See [`AutomatonWeight::set_expansion_class`].
+pub type ExpansionClass = Arc<ClassOf>;
+
+/// The documents a search is limited to, as far as its terms go: their posting lists are read there
+/// alone ([`TermScope::docs_of`]), and a capped expansion counts only terms with a document there
+/// ([`AutomatonWeight::set_term_scope`]). For a segment, its doc ranges (inclusive, sorted, not
+/// overlapping), or None for the whole segment.
 #[derive(Clone)]
 pub struct TermScope(
     #[allow(clippy::type_complexity)]
-    pub Arc<dyn Fn(&SegmentReader) -> crate::Result<Option<Vec<(DocId, DocId)>>> + Send + Sync>,
+    pub Arc<dyn Fn(&SegmentReader) -> crate::Result<Option<ScopeRanges>> + Send + Sync>,
 );
+
+/// A segment's doc ranges (first and last doc), shared by all who ask for them.
+pub type ScopeRanges = Arc<[(DocId, DocId)]>;
+
+impl TermScope {
+    /// The docs from the first of `scope` in `segment` to its last; every doc without a scope.
+    pub fn docs_of(
+        scope: Option<&TermScope>,
+        segment: &SegmentReader,
+    ) -> crate::Result<std::ops::Range<DocId>> {
+        let ranges = match scope {
+            Some(scope) => (scope.0)(segment)?,
+            None => None,
+        };
+        Ok(match ranges.as_deref() {
+            None => 0..segment.max_doc(),
+            Some([]) => 0..0,
+            Some([(first, _), .., (_, last)] | [(first, last)]) => *first..last.saturating_add(1),
+        })
+    }
+}
 
 impl fmt::Debug for TermScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -162,7 +237,7 @@ pub fn term_in_doc_ranges(
 }
 
 /// Per walked dictionary: the doc ranges its terms must reach (None: any doc).
-type Scopes = Vec<Option<Vec<(DocId, DocId)>>>;
+type Scopes = Vec<Option<ScopeRanges>>;
 
 /// Whether a term read from dictionary `at` reaches its scope.
 fn in_scope(
@@ -193,6 +268,8 @@ pub struct AutomatonWeight<A> {
     max_expansions: Option<usize>,
     // Primary sort key for capping; `None` ranks every term 0.
     expansion_rank: Option<ExpansionRank>,
+    // Sort key before the length for capping without a rank; `None`: one class.
+    expansion_class: Option<ExpansionClass>,
     // Characters that do not count towards a term's length when capping.
     zero_width: ZeroWidthChars,
     // Terms that always keep a slot under the cap (when they match).
@@ -202,6 +279,8 @@ pub struct AutomatonWeight<A> {
     // When set, a capped expansion keeps (and counts toward the cap) only
     // the terms with a document in the scope.
     term_scope: Option<TermScope>,
+    // See `set_cancel_flag`.
+    cancel: Option<Arc<AtomicBool>>,
     // The expansion over `cap_segments`, computed by the first scorer.
     global_terms: OnceLock<crate::Result<GlobalTerms>>,
     // Each segment's matched terms, read by its first scorer: the other
@@ -212,7 +291,7 @@ pub struct AutomatonWeight<A> {
 }
 
 /// One segment's walk (see `AutomatonWeight::segment_terms`): its term
-/// infos, the keys for the sink (sorted; None without a sink) and whether
+/// infos, the keys for the sink (sorted, the infos in their order; None without a sink) and whether
 /// the cap left out a matching term.
 struct SegmentTerms {
     infos: Vec<TermInfo>,
@@ -269,7 +348,7 @@ type KeptTerm = (Vec<u8>, Option<Vec<(u32, TermInfo)>>);
 impl<A> AutomatonWeight<A>
 where
     A: Automaton + Send + Sync + 'static,
-    A::State: Clone,
+    A::State: Clone + Send,
 {
     /// Create a new AutomationWeight
     pub fn new<IntoArcA: Into<Arc<A>>>(field: Field, automaton: IntoArcA) -> AutomatonWeight<A> {
@@ -280,10 +359,12 @@ where
             matched_terms_sink: None,
             max_expansions: None,
             expansion_rank: None,
+            expansion_class: None,
             zero_width: ZeroWidthChars::NONE,
             pinned_terms: Vec::new(),
             cap_segments: None,
             term_scope: None,
+            cancel: None,
             global_terms: OnceLock::new(),
             segment_terms: SegmentMemo::default(),
         }
@@ -302,10 +383,12 @@ where
             matched_terms_sink: None,
             max_expansions: None,
             expansion_rank: None,
+            expansion_class: None,
             zero_width: ZeroWidthChars::NONE,
             pinned_terms: Vec::new(),
             cap_segments: None,
             term_scope: None,
+            cancel: None,
             global_terms: OnceLock::new(),
             segment_terms: SegmentMemo::default(),
         }
@@ -347,10 +430,12 @@ where
     ///
     /// When the cap leaves out a matching term, an attached
     /// [`MatchedTermsSink`] is marked truncated
-    /// ([`MatchedTermsSink::is_truncated`]). Without a rank nothing extra is
-    /// walked unless the cap is filled exactly at the end of a length level; then the walk
-    /// searches depth first for one more match (stopping at the first; when
-    /// none exists it may visit the rest of the matching subtree).
+    /// ([`MatchedTermsSink::is_truncated`]). Without a rank the walk ends with the length level
+    /// that fills the cap. Where that level fills it exactly, one more match is searched depth
+    /// first (stopping at the first; when none exists this may visit the rest of the matching
+    /// subtree), and in a scope ([`set_term_scope`](Self::set_term_scope)) the walk goes on up to
+    /// one there. A walk that holds many beginnings of terms and has met few terms also streams the
+    /// dictionary once, up to the cap, to see whether all matches fit it.
     pub fn set_max_expansions(&mut self, cap: usize) {
         self.segment_terms.clear();
         self.max_expansions = Some(cap);
@@ -388,10 +473,27 @@ where
         self.term_scope = Some(scope);
     }
 
+    /// Once `cancel` is set, the postings that settle which terms a full cap keeps are no longer
+    /// read. The terms kept are then not the best: for a search whose result is dropped when it is
+    /// cancelled. (The walk itself is ended by the automaton.)
+    pub fn set_cancel_flag(&mut self, cancel: Arc<AtomicBool>) {
+        self.segment_terms.clear();
+        self.cancel = Some(cancel);
+    }
+
     /// The primary key the cap sorts by (e.g. a fuzzy match's edit distance).
     pub fn set_expansion_rank(&mut self, rank: ExpansionRank) {
         self.segment_terms.clear();
         self.expansion_rank = Some(rank);
+    }
+
+    /// Without a rank: classes of terms, told by how they begin, that take the cap's slots one
+    /// after the other, each its shortest terms first (e.g. a word before a mark, then the longer
+    /// words). One walk reads them all: what is left of a class is not visited once the cap has no
+    /// room for more of it. (A rank, or a JSON path, leaves the classes out.)
+    pub fn set_expansion_class(&mut self, class: ExpansionClass) {
+        self.segment_terms.clear();
+        self.expansion_class = Some(class);
     }
 
     /// Characters that do not count towards a term's length when the cap
@@ -408,14 +510,13 @@ where
     }
 
     /// Every match as slots when there are fewer slots than `cap`, by a plain
-    /// depth-first stream of each dictionary (no level frontier held); None
+    /// depth-first stream of each dictionary (it holds no nodes of its own); None
     /// as soon as the cap is reached (the shortest-first walk then decides
     /// which slots are kept). With fewer than `cap` slots every match is kept
     /// whatever the order, so the result is the shortest-first walk's set
-    /// (and a pinned term then never pushes one out). A pattern whose
+    /// (and a pinned term then never pushes one out). For a pattern whose
     /// matches are few but whose live prefixes cover most of the dictionary
-    /// (e.g. a regex asking for 15 letters or more) is read here without the
-    /// frontier of every level (issue #55 item 6).
+    /// (e.g. a regex asking for 15 letters or more, issue #55 item 6).
     fn all_under_cap(
         &self,
         indexes: &[&InvertedIndexReader],
@@ -423,35 +524,40 @@ where
         cap: usize,
         scopes: Option<&Scopes>,
     ) -> io::Result<Option<Vec<StrippedGroup>>> {
-        let mut forms: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
-        let mut all = Vec::new();
+        let class_of = |key: &[u8]| self.expansion_class.as_ref().map_or(0, |of| of(key).0);
+        let mut forms: rustc_hash::FxHashSet<(u32, Vec<u8>)> = rustc_hash::FxHashSet::default();
+        let mut all: BTreeMap<u32, Vec<(Vec<u8>, TermInfo, u32)>> = BTreeMap::new();
+        let mut walked = Walked(0);
         for (at, dict) in dicts.iter().enumerate() {
             let mut stream = self.automaton_stream_with_keys(dict)?;
             while stream.advance() {
+                walked.0 += 1;
                 let info = stream.value();
                 if !in_scope(scopes, indexes, at as u32, info)? {
                     continue;
                 }
                 let key = stream.key();
-                let stripped = self.zero_width.strip(key);
-                if !forms.contains(stripped.as_ref()) {
-                    if forms.len() + 1 >= cap {
-                        return Ok(None);
-                    }
-                    forms.insert(stripped.into_owned());
+                let class = class_of(key);
+                forms.insert((class, self.zero_width.strip(key).into_owned()));
+                if forms.len() >= cap {
+                    return Ok(None);
                 }
-                all.push((key.to_vec(), info.clone(), at as u32));
+                let term = (key.to_vec(), info.clone(), at as u32);
+                all.entry(class).or_default().push(term);
             }
         }
-        Ok(Some(group_by_stripped(all, self.zero_width)))
+        let groups = all
+            .into_values()
+            .flat_map(|terms| group_by_stripped(terms, self.zero_width));
+        Ok(Some(groups.collect()))
     }
 
-    /// Level-by-level walk of the dictionaries in lockstep (shortest level of
-    /// any dictionary first); stops at `cap` slots. A slot is one
-    /// zero-width-stripped form; its document count is summed over its terms
-    /// and dictionaries. Ties on the last level go to the higher document
-    /// count, then byte order. Also returns whether the cap left out a
-    /// matching term.
+    /// Walks the dictionaries in lockstep, one length after the other, and
+    /// stops at `cap` slots. A slot is one zero-width-stripped form of one
+    /// class; its document count is summed over its terms and dictionaries.
+    /// The classes take the slots one after the other, each its shortest
+    /// terms first; ties at the cut go to the higher document count, then
+    /// byte order. Also returns whether the cap left out a matching term.
     fn cap_shortest_first(
         &self,
         indexes: &[&InvertedIndexReader],
@@ -461,57 +567,93 @@ where
     ) -> io::Result<(Vec<StrippedGroup>, bool)> {
         let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let automaton: &A = &self.automaton;
-        if let Some(all) = self.all_under_cap(indexes, &dicts, cap, scopes)? {
-            return Ok((all, false));
-        }
+        let class_of = self.expansion_class.as_deref();
         let mut walks: Vec<_> = dicts
             .iter()
-            .map(|dict| dict.search_shortest_first(automaton, self.zero_width))
+            .map(|dict| dict.search_shortest_first_by_class(automaton, self.zero_width, class_of))
             .collect();
-        let mut pending = Vec::with_capacity(walks.len());
-        for walk in walks.iter_mut() {
-            pending.push(walk.next_level()?);
-        }
-        // A walk whose level was taken reads its next level only when the
-        // loop needs it (issue #55 item 33): the level after the one that
-        // fills the cap is never read (only searched for one more match
-        // when the truncation flag is asked for).
-        let mut stale = vec![false; walks.len()];
-        macro_rules! refill {
-            () => {
-                for ((slot, walk), stale) in pending.iter_mut().zip(walks.iter_mut()).zip(stale.iter_mut()) {
-                    if *stale {
-                        *slot = walk.next_level()?;
-                        *stale = false;
-                    }
-                }
-            };
-        }
-        let mut kept: Vec<StrippedGroup> = Vec::new();
+        let mut classes: BTreeMap<u32, ClassSlots> = BTreeMap::new();
         let mut truncated = false;
-        while kept.len() < cap {
-            refill!();
-            let Some(length) = pending.iter().flatten().map(|(len, _)| *len).min() else {
-                break;
-            };
-            let mut level = Vec::new();
-            for (at, (slot, stale)) in pending.iter_mut().zip(stale.iter_mut()).enumerate() {
-                if slot.as_ref().is_some_and(|(len, _)| *len == length) {
-                    let (_, terms) = slot.take().expect("checked above");
-                    for (key, info) in terms {
-                        if in_scope(scopes, indexes, at as u32, &info)? {
-                            level.push((key, info, at as u32));
-                        }
+        let mut may_stream = true;
+        let mut walked = Walked(0);
+        let is_cancelled = || {
+            let cancel = self.cancel.as_ref();
+            cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+        };
+        'walk: loop {
+            // The first class with all the slots the ones before it leave (these may still take
+            // more of them): what is left of it, and the classes after it, get none.
+            let mut room = cap;
+            let mut full = None;
+            for (&class, slots) in &classes {
+                if slots.forms >= room {
+                    truncated |= slots.forms > room || classes.range(class + 1..).next().is_some();
+                    full = Some(class);
+                    break;
+                }
+                room -= slots.forms;
+            }
+            if let Some(class) = full {
+                let looks_on = check_more && !truncated;
+                // (in a scope a term is one more only with a document there: read on up to it)
+                if !looks_on || scopes.is_none() {
+                    truncated |= looks_on && walks.iter().any(|walk| walk.has_more_from(class));
+                    if class == 0 {
+                        break;
                     }
-                    *stale = true;
+                    walks.iter_mut().for_each(|walk| walk.leave_out(class));
+                }
+            } else {
+                let width = walks.iter().map(|walk| walk.width()).sum::<usize>();
+                // (those the cap counts: in a scope most of the terms met may have no document)
+                let met = classes.values().map(|slots| slots.forms).sum::<usize>();
+                let is_sparse = met.saturating_mul(SPARSE_WALK) < width;
+                if may_stream && width > STREAM_FROM && is_sparse {
+                    may_stream = false;
+                    if let Some(all) = self.all_under_cap(indexes, &dicts, cap, scopes)? {
+                        return Ok((all, false));
+                    }
                 }
             }
-            let mut groups = group_by_stripped(level, self.zero_width);
+            let mut level: BTreeMap<u32, Vec<(Vec<u8>, TermInfo, u32)>> = BTreeMap::new();
+            let mut is_over = true;
+            for (at, walk) in walks.iter_mut().enumerate() {
+                let Some(terms): Option<ClassedLevel> = walk.step()? else {
+                    continue;
+                };
+                is_over = false;
+                walked.0 += terms.len() as u64;
+                for (n, (key, info, class)) in terms.into_iter().enumerate() {
+                    // (in a scope each term's postings are read)
+                    if scopes.is_some() && n % 256 == 0 && is_cancelled() {
+                        break 'walk;
+                    }
+                    if in_scope(scopes, indexes, at as u32, &info)? {
+                        level.entry(class).or_default().push((key, info, at as u32));
+                    }
+                }
+            }
+            if is_over {
+                break;
+            }
+            for (class, terms) in level {
+                let groups = group_by_stripped(terms, self.zero_width);
+                let slots = classes.entry(class).or_default();
+                slots.forms += groups.len();
+                slots.levels.push(groups);
+            }
+        }
+        let mut kept: Vec<StrippedGroup> = Vec::new();
+        for mut groups in classes.into_values().flat_map(|slots| slots.levels) {
             let room = cap - kept.len();
             if groups.len() > room {
                 truncated = true;
+                if room == 0 {
+                    break;
+                }
                 // the cut is decided by doc counts: a group of several terms counts each doc once
-                settle_cut(indexes, &mut groups, room, self.pinned_terms.len())?;
+                let cancel = self.cancel.as_deref();
+                settle_cut(indexes, &mut groups, room, self.pinned_terms.len(), cancel)?;
                 groups.sort_unstable_by(|a, b| {
                     b.doc_freq
                         .cmp(&a.doc_freq)
@@ -520,36 +662,6 @@ where
                 groups.truncate(room);
             }
             kept.extend(groups);
-        }
-        if !truncated && kept.len() >= cap && check_more {
-            if scopes.is_some() {
-                // one more matching term inside the scope (the levels left, in turn)
-                'more: loop {
-                    refill!();
-                    let Some(length) = pending.iter().flatten().map(|(len, _)| *len).min() else {
-                        break;
-                    };
-                    for (at, (slot, stale)) in pending.iter_mut().zip(stale.iter_mut()).enumerate() {
-                        if slot.as_ref().is_some_and(|(len, _)| *len == length) {
-                            let (_, terms) = slot.take().expect("checked above");
-                            for (_, info) in terms {
-                                if in_scope(scopes, indexes, at as u32, &info)? {
-                                    truncated = true;
-                                    break 'more;
-                                }
-                            }
-                            *stale = true;
-                        }
-                    }
-                }
-            } else {
-                // a level still held, or a walk with one more match (a
-                // depth-first search from its frontier, its next level unread)
-                truncated = pending.iter().any(Option::is_some);
-                for walk in walks.iter_mut() {
-                    truncated = truncated || walk.has_more()?;
-                }
-            }
         }
         Ok((kept, truncated))
     }
@@ -605,7 +717,8 @@ where
                 .iter_mut()
                 .map(|s| std::mem::replace(&mut s.2, StrippedGroup::new(Vec::new())))
                 .collect();
-            settle_cut(indexes, &mut tied, cap - first, self.pinned_terms.len())?;
+            let cancel = self.cancel.as_deref();
+            settle_cut(indexes, &mut tied, cap - first, self.pinned_terms.len(), cancel)?;
             for (slot, group) in slots[first..end].iter_mut().zip(tied) {
                 slot.2 = group;
             }
@@ -625,17 +738,17 @@ where
 
     /// The kept terms of a capped expansion over `dicts` (several = one cap
     /// for all of them), pinned terms included, and whether the cap left out
-    /// a matching term.
+    /// a matching term (`check_more`: also where it is filled exactly).
     fn capped_terms(
         &self,
         indexes: &[&InvertedIndexReader],
         cap: usize,
+        check_more: bool,
         scopes: Option<&Scopes>,
     ) -> io::Result<(Vec<KeptTerm>, bool)> {
         let dicts: Vec<&TermDictionary> = indexes.iter().map(|i| i.terms()).collect();
         let dicts = dicts.as_slice();
         let (mut slots, mut truncated) = if self.uses_shortest_first_walk() {
-            let check_more = self.matched_terms_sink.is_some() || dicts.len() > 1;
             self.cap_shortest_first(indexes, cap, check_more, scopes)?
         } else {
             // A rank decides which terms a full cap leaves out: one full walk
@@ -715,7 +828,7 @@ where
                 }
                 let refs: Vec<&InvertedIndexReader> = indexes.iter().map(|i| &**i).collect();
                 let scopes = self.scopes_of(segments)?;
-                let (terms, truncated) = self.capped_terms(&refs, cap, scopes.as_ref())?;
+                let (terms, truncated) = self.capped_terms(&refs, cap, true, scopes.as_ref())?;
                 Ok(GlobalTerms { terms, truncated })
             })();
             let _ = self.global_terms.set(computed);
@@ -736,7 +849,9 @@ where
         inverted: &InvertedIndexReader,
     ) -> io::Result<Arc<SegmentTerms>> {
         let terms = self.segment_terms.get_or_open(reader.segment_id(), || {
-            self.walk_matched_terms(reader, inverted).map(Arc::new)
+            let wants_keys = self.matched_terms_sink.is_some();
+            self.walk_matched_terms(reader, inverted, wants_keys)
+                .map(Arc::new)
         })?;
         if let Some(sink) = &self.matched_terms_sink {
             if let Some(keys) = &terms.keys {
@@ -750,13 +865,14 @@ where
     }
 
     /// [`matched_terms`](Self::matched_terms)'s walk of one segment.
+    /// `wants_keys`: the terms too, not their infos alone.
     fn walk_matched_terms(
         &self,
         reader: &SegmentReader,
         inverted: &InvertedIndexReader,
+        wants_keys: bool,
     ) -> io::Result<SegmentTerms> {
         let term_dict = inverted.terms();
-        let wants_keys = self.matched_terms_sink.is_some();
         if let Some(cap) = self.max_expansions {
             let local;
             // this dictionary's place among the walked ones (None: not walked)
@@ -773,12 +889,11 @@ where
                     let scopes = self
                         .scopes_of(std::slice::from_ref(reader))
                         .map_err(crate::TantivyError::into_io)?;
-                    local = self.capped_terms(&[inverted], cap, scopes.as_ref())?;
+                    local = self.capped_terms(&[inverted], cap, wants_keys, scopes.as_ref())?;
                     (&local.0, local.1, Some(0))
                 }
             };
-            let mut infos = Vec::with_capacity(kept.len());
-            let mut keys: Option<Vec<Vec<u8>>> = wants_keys.then(|| Vec::with_capacity(kept.len()));
+            let mut found: Vec<(&[u8], TermInfo)> = Vec::with_capacity(kept.len());
             for (key, walked) in kept {
                 // the walk's own info when it read this dictionary, else a lookup
                 let info = match (walked, at) {
@@ -788,17 +903,14 @@ where
                         .map(|(_, info)| info.clone()),
                     _ => term_dict.get(key)?,
                 };
-                if let Some(info) = info {
-                    infos.push(info);
-                    if let Some(keys) = keys.as_mut() {
-                        keys.push(key.clone());
-                    }
-                }
+                found.extend(info.map(|info| (key.as_slice(), info)));
             }
-            if let Some(keys) = keys.as_mut() {
-                keys.sort_unstable();
-                keys.dedup();
+            let mut keys = None;
+            if wants_keys {
+                found.sort_unstable_by_key(|(key, _)| *key);
+                keys = Some(found.iter().map(|(key, _)| key.to_vec()).collect());
             }
+            let infos = found.into_iter().map(|(_, info)| info).collect();
             return Ok(SegmentTerms::new(infos, keys, truncated));
         }
         // No cap: the plain stream (keys only when a sink wants them, in
@@ -927,7 +1039,9 @@ where
                 builder.into_stream()?
             }
         };
+        let mut walked = Walked(0);
         while stream.advance() {
+            walked.0 += 1;
             if let Some(ranges) = scope {
                 if !term_in_doc_ranges(inverted, stream.value(), ranges)? {
                     continue;
@@ -980,6 +1094,20 @@ where
         Ok(terms.infos.clone())
     }
 
+    /// The terms the automaton matches in `reader`'s dictionary (under a cap: those kept), in byte
+    /// order, each with its info, and whether the cap left out a matching term. A sink gets
+    /// nothing.
+    #[allow(clippy::type_complexity)]
+    pub fn get_match_terms(
+        &self,
+        reader: &SegmentReader,
+    ) -> crate::Result<(Vec<(Vec<u8>, TermInfo)>, bool)> {
+        let inverted_index = reader.inverted_index(self.field)?;
+        let terms = self.walk_matched_terms(reader, &inverted_index, true)?;
+        let keys = terms.keys.unwrap_or_default();
+        Ok((keys.into_iter().zip(terms.infos).collect(), terms.truncated))
+    }
+
     /// Reports the terms that match the automaton to the attached
     /// [`MatchedTermsSink`]; false when there are none.
     pub(crate) fn report_match_terms(&self, reader: &SegmentReader) -> crate::Result<bool> {
@@ -997,7 +1125,7 @@ where
 impl<A> Weight for AutomatonWeight<A>
 where
     A: Automaton + Send + Sync + 'static,
-    A::State: Clone,
+    A::State: Clone + Send,
 {
     fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
         self.report_match_terms(reader)?;
@@ -1033,6 +1161,19 @@ type FormSlots = rustc_hash::FxHashMap<Vec<u8>, (u32, usize, StrippedGroup)>;
 /// and threads would cost more than the walk saves).
 /// (The crate's tests split every dictionary, so the cap tests run on the split walk.)
 const PARALLEL_WALK_MIN_TERMS: usize = if cfg!(test) { 2 } else { 200_000 };
+
+/// A shortest-first walk that holds more beginnings of terms than this, and has met fewer than one
+/// slot for [`SPARSE_WALK`] of them, first asks a plain stream whether all terms fit the cap.
+const STREAM_FROM: usize = if cfg!(test) { 8 } else { 1 << 14 };
+const SPARSE_WALK: usize = 64;
+
+/// The slots of one class in a shortest-first walk.
+#[derive(Default)]
+struct ClassSlots {
+    /// One length after the other.
+    levels: Vec<Vec<StrippedGroup>>,
+    forms: usize,
+}
 
 /// Key ranges per pool thread in a split full walk (see
 /// `AutomatonWeight::full_walk_parts`): with one range per thread, the
@@ -1143,12 +1284,14 @@ impl StrippedGroup {
 /// Any count between the exact one and the sum sorts such a group on the same
 /// side of the cut, so only the groups in between are read. `pins`: the cut
 /// is also settled for each room down to `room - pins` (each pinned term
-/// missing from the kept groups takes the worst kept group's slot).
+/// missing from the kept groups takes the worst kept group's slot). `cancel`:
+/// once set nothing more is read, and the counts are of no use.
 fn settle_cut(
     indexes: &[&InvertedIndexReader],
     groups: &mut [StrippedGroup],
     room: usize,
     pins: usize,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
     for room in room.saturating_sub(pins).max(1)..=room {
         if groups.len() <= room {
@@ -1158,29 +1301,61 @@ fn settle_cut(
         let mut highs: Vec<u64> = groups.iter().map(|g| g.doc_freq).collect();
         let (_, &mut out_below, _) = lows.select_nth_unstable_by(room - 1, |a, b| b.cmp(a));
         let (_, &mut in_above, _) = highs.select_nth_unstable_by(room, |a, b| b.cmp(a));
-        for group in groups.iter_mut().filter(|g| g.terms.len() > 1 && !g.exact) {
-            if group.doc_freq >= out_below && group.min_docs() <= in_above {
-                group.doc_freq = union_doc_freq(indexes, &group.terms, &group.infos)?;
+        let contested: Vec<&mut StrippedGroup> = groups
+            .iter_mut()
+            .filter(|g| g.terms.len() > 1 && !g.exact)
+            .filter(|g| g.doc_freq >= out_below && g.min_docs() <= in_above)
+            .collect();
+        let settle = |group: &mut StrippedGroup| -> io::Result<()> {
+            let summed = group.term_doc_freqs.iter().sum();
+            GROUPS_SETTLED.fetch_add(1, Ordering::Relaxed);
+            SETTLING_POSTINGS.fetch_add(summed, Ordering::Relaxed);
+            if let Some(docs) = union_doc_freq(indexes, &group.terms, &group.infos, cancel)? {
+                group.doc_freq = docs;
                 group.exact = true;
             }
+            Ok(())
+        };
+        // (a thread of no pool reads them itself: rayon would start its global pool)
+        if contested.len() > 1 && rayon::current_thread_index().is_some() {
+            use rayon::prelude::*;
+            contested.into_par_iter().try_for_each(settle)?;
+        } else {
+            contested.into_iter().try_for_each(settle)?;
         }
     }
     Ok(())
 }
 
+/// More docs of one form than this (64 KB) are counted in a bit per doc of the
+/// segment, so a thread holds that at most, however many postings a form has.
+const LISTED_DOCS: usize = if cfg!(test) { 16 } else { 1 << 14 };
+
 /// The docs holding any of `terms` (one zero-width-stripped form), each
 /// counted once, summed over `indexes` (segments hold disjoint docs).
 /// `infos`: each term's infos as the walk read them (aligned with `terms`;
-/// None: looked up).
+/// None: looked up). None once `cancel` is set (asked before every block).
 fn union_doc_freq(
     indexes: &[&InvertedIndexReader],
     terms: &[Vec<u8>],
     infos: &[Option<Vec<(u32, TermInfo)>>],
-) -> io::Result<u64> {
+    cancel: Option<&AtomicBool>,
+) -> io::Result<Option<u64>> {
+    let is_cancelled = || cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+    let set = |docs: &mut Vec<DocId>, bits: &mut Vec<u64>| {
+        for doc in docs.drain(..) {
+            let word = (doc / 64) as usize;
+            if word >= bits.len() {
+                bits.resize(word + 1, 0);
+            }
+            bits[word] |= 1 << (doc % 64);
+        }
+    };
     let mut total = 0u64;
-    let (mut docs, mut term_docs, mut merged) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut docs, mut bits) = (Vec::new(), Vec::new());
     for (at, inverted) in indexes.iter().enumerate() {
         docs.clear();
+        bits.clear();
         for (term, walked) in terms.iter().zip(infos) {
             let info = match walked {
                 Some(walked) => walked
@@ -1194,48 +1369,29 @@ fn union_doc_freq(
             };
             let mut postings =
                 inverted.read_block_postings_from_terminfo(&info, IndexRecordOption::Basic)?;
-            term_docs.clear();
-            loop {
-                let block = postings.docs();
-                if block.is_empty() {
-                    break;
+            while !postings.docs().is_empty() {
+                if is_cancelled() {
+                    return Ok(None);
                 }
-                term_docs.extend_from_slice(block);
+                docs.extend_from_slice(postings.docs());
+                if docs.len() > LISTED_DOCS {
+                    set(&mut docs, &mut bits);
+                }
                 postings.advance();
             }
-            // each term's docs come sorted: merged in, no sort
-            merge_sorted_dedup(&docs, &term_docs, &mut merged);
-            std::mem::swap(&mut docs, &mut merged);
         }
-        total += docs.len() as u64;
-    }
-    Ok(total)
-}
-
-/// `a` and `b` (each sorted, no repeats) into `out`, sorted, each doc once.
-fn merge_sorted_dedup(a: &[crate::DocId], b: &[crate::DocId], out: &mut Vec<crate::DocId>) {
-    out.clear();
-    out.reserve(a.len() + b.len());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => {
-                out.push(a[i]);
-                i += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                out.push(b[j]);
-                j += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                out.push(a[i]);
-                i += 1;
-                j += 1;
-            }
+        if bits.is_empty() {
+            // (the stable sort takes each term's docs, in order already, as one run: many terms are
+            // merged in pairs, not one after the other into a growing list)
+            docs.sort();
+            docs.dedup();
+            total += docs.len() as u64;
+        } else {
+            set(&mut docs, &mut bits);
+            total += bits.iter().map(|word| u64::from(word.count_ones())).sum::<u64>();
         }
     }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
+    Ok(Some(total))
 }
 
 /// Groups a level's terms by their zero-width-stripped form, keeping the
@@ -1260,6 +1416,9 @@ fn group_by_stripped(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
     use tantivy_fst::Automaton;
 
     use super::AutomatonWeight;
@@ -1554,7 +1713,15 @@ mod tests {
         };
         let mut exact = groups()?;
         for g in exact.iter_mut() {
-            g.doc_freq = super::union_doc_freq(&[&inverted], &g.terms, &g.infos)?;
+            let docs = super::union_doc_freq(&[&inverted], &g.terms, &g.infos, None)?;
+            g.doc_freq = docs.expect("not cancelled");
+        }
+        // a cancelled search reads none of them
+        let mut cancelled = groups()?;
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        super::settle_cut(&[&inverted], &mut cancelled, 10, 0, Some(&flag))?;
+        for (cancelled, summed) in cancelled.iter().zip(groups()?) {
+            assert_eq!(cancelled.doc_freq, summed.doc_freq);
         }
         let exact_kept = |room: usize| {
             let mut g = groups().unwrap();
@@ -1567,7 +1734,7 @@ mod tests {
         for room in 1..40 {
             for pins in [0, 2] {
                 let mut settled = groups()?;
-                super::settle_cut(&[&inverted], &mut settled, room, pins)?;
+                super::settle_cut(&[&inverted], &mut settled, room, pins, None)?;
                 read_fewer |= settled
                     .iter()
                     .zip(&exact)
@@ -1706,6 +1873,164 @@ mod tests {
             weight.scorer(reader, 1.0).unwrap();
         }
         (sink.take_strings(), sink.is_truncated())
+    }
+
+    /// Matches the terms that hold a `b`.
+    struct HoldsB;
+
+    impl Automaton for HoldsB {
+        type State = bool;
+
+        fn start(&self) -> bool {
+            false
+        }
+
+        fn is_match(&self, holds: &bool) -> bool {
+            *holds
+        }
+
+        fn accept(&self, holds: &bool, byte: u8) -> bool {
+            *holds || byte == b'b'
+        }
+    }
+
+    static MARKS: [(char, char); 1] = [('\u{300}', '\u{36F}')];
+
+    fn letters_of(term: &str) -> String {
+        let is_letter = |c: &char| c.is_ascii_alphabetic();
+        term.chars().filter(is_letter).collect()
+    }
+
+    /// "ab" itself, then what goes on with a `b`, then all others.
+    fn class_after_ab(term: &[u8]) -> (u32, bool) {
+        let letters = letters_of(std::str::from_utf8(term).unwrap());
+        match letters.as_bytes() {
+            [] | [b'a'] => (2, false),
+            [b'a', b'b'] => (0, false),
+            [b'a', b'b', b'b', ..] => (1, true),
+            _ => (2, true),
+        }
+    }
+
+    #[test]
+    fn test_automaton_weight_cap_keeps_what_a_full_walk_keeps() -> crate::Result<()> {
+        let mut seed = 11u64;
+        let mut next = move |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        const IN_SCOPE: usize = 6;
+        for round in 0..12 {
+            // three segments of 25 docs, terms of three letters with quotes and marks between them
+            let mut segments: Vec<Vec<Vec<String>>> = Vec::new();
+            for _ in 0..3 {
+                let mut term = || {
+                    let mut term = String::new();
+                    for _ in 0..1 + next(5) {
+                        term.push(['a', 'b', 'c'][next(3)]);
+                        if next(5) == 0 {
+                            term.push(['"', '\'', '\u{301}', '\u{302}'][next(4)]);
+                        }
+                    }
+                    term
+                };
+                segments.push((0..25).map(|_| (0..4).map(|_| term()).collect()).collect());
+            }
+            let mut schema = Schema::builder();
+            let title = schema.add_text_field("title", STRING);
+            let index = Index::create_in_ram(schema.build());
+            let mut writer: IndexWriter = index.writer_for_tests()?;
+            writer.set_merge_policy(Box::new(crate::indexer::NoMergePolicy));
+            for docs in &segments {
+                for terms in docs {
+                    let mut doc = crate::TantivyDocument::default();
+                    terms.iter().for_each(|term| doc.add_text(title, term));
+                    writer.add_document(doc)?;
+                }
+                writer.commit()?;
+            }
+            let searcher = index.reader()?.searcher();
+            assert_eq!(searcher.segment_readers().len(), 3);
+            for (has_classes, has_scope) in [(false, false), (true, false), (false, true), (true, true)] {
+                // each form of each class, the best first: its terms, and the docs that hold one
+                type Form = (BTreeSet<String>, BTreeSet<(usize, usize)>);
+                let mut forms: BTreeMap<(u32, usize, String), Form> = BTreeMap::new();
+                for (ord, docs) in segments.iter().enumerate() {
+                    let in_scope = if has_scope { IN_SCOPE } else { docs.len() };
+                    let known: BTreeSet<&String> = docs[..in_scope].iter().flatten().collect();
+                    for (doc, terms) in docs.iter().enumerate() {
+                        for term in terms {
+                            if !term.contains('b') || !known.contains(term) {
+                                continue;
+                            }
+                            let letters = letters_of(term);
+                            let class = match has_classes {
+                                true => class_after_ab(term.as_bytes()).0,
+                                false => 0,
+                            };
+                            let form = forms.entry((class, letters.len(), letters)).or_default();
+                            form.0.insert(term.clone());
+                            form.1.insert((ord, doc));
+                        }
+                    }
+                }
+                let mut forms: Vec<_> = forms.into_iter().collect();
+                forms.sort_by_key(|((class, length, letters), (_, docs))| {
+                    (*class, *length, std::cmp::Reverse(docs.len()), letters.clone())
+                });
+                for cap in [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, forms.len(), forms.len() + 1] {
+                    let mut expected: Vec<String> = Vec::new();
+                    for (_, (terms, _)) in forms.iter().take(cap) {
+                        expected.extend(terms.iter().cloned());
+                    }
+                    expected.sort();
+                    let kept = || -> crate::Result<(Vec<String>, bool)> {
+                        let mut weight = AutomatonWeight::new(title, HoldsB);
+                        let sink = super::MatchedTermsSink::new();
+                        weight.set_matched_terms_sink(sink.clone());
+                        weight.set_max_expansions(cap);
+                        weight.set_zero_width_chars(
+                            crate::termdict::ZeroWidthChars::new(b"'\"").with_ranges(&MARKS),
+                        );
+                        if has_classes {
+                            weight.set_expansion_class(Arc::new(class_after_ab));
+                        }
+                        if has_scope {
+                            let first: super::ScopeRanges = Arc::from([(0, IN_SCOPE as u32 - 1)]);
+                            weight.set_term_scope(super::TermScope(Arc::new(move |_| {
+                                Ok(Some(first.clone()))
+                            })));
+                        }
+                        weight.set_cap_across_segments(searcher.segment_readers());
+                        let mut found = BTreeSet::new();
+                        for reader in searcher.segment_readers() {
+                            weight.report_match_terms(reader)?;
+                            // the terms with their infos are the dictionary's
+                            let (terms, _) = weight.get_match_terms(reader)?;
+                            let inverted = reader.inverted_index(title)?;
+                            for (term, info) in terms {
+                                assert_eq!(inverted.terms().get(&term)?, Some(info));
+                                found.insert(String::from_utf8(term).unwrap());
+                            }
+                        }
+                        let kept = sink.take_strings();
+                        assert_eq!(kept, found.into_iter().collect::<Vec<_>>());
+                        Ok((kept, sink.is_truncated()))
+                    };
+                    let expected = (expected, forms.len() > cap);
+                    let case = format!("round {round} classes {has_classes} scope {has_scope} cap {cap}");
+                    assert_eq!(kept()?, expected, "{case}");
+                    assert_eq!(pool.install(kept)?, expected, "{case}, on a pool");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn index_in_segments(segments: &[&[&str]]) -> crate::Result<Index> {
