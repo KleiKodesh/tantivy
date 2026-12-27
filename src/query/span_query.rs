@@ -106,6 +106,8 @@ pub struct SpanQuery {
     ordered: bool,
     /// Window mode: `Some(max_span)` (see [`SpanQuery::set_window`]).
     window: Option<u32>,
+    /// See [`SpanQuery::term_lists`].
+    lists: Arc<SharedTermLists>,
 }
 
 impl std::fmt::Debug for SpanQuery {
@@ -129,6 +131,7 @@ impl SpanQuery {
             gaps: Vec::new(),
             ordered: true,
             window: None,
+            lists: Arc::default(),
         }
     }
 
@@ -137,7 +140,16 @@ impl SpanQuery {
     pub fn then_within(mut self, max_words_between: u32, slot: Arc<dyn SpanTermSource>) -> Self {
         self.gaps.push(max_words_between);
         self.slots.push(slot);
+        // (a clone made before has fewer slots)
+        self.lists = Arc::default();
         self
+    }
+
+    /// The posting lists (with positions) the scorers of this query and of its clones hold in each
+    /// segment, one [`TermLists`] per slot in the order of the slots. Who also reads the slots'
+    /// terms (a score of the matches) takes them from here, or opens them here for the scorers.
+    pub fn term_lists(&self) -> Arc<SharedTermLists> {
+        self.lists.clone()
     }
 
     /// Ordered (default): slots must appear in query order. Unordered: each
@@ -175,7 +187,7 @@ impl Query for SpanQuery {
             gaps: self.gaps.clone(),
             ordered: self.ordered,
             window: self.window,
-            lists: SharedTermLists::default(),
+            lists: self.lists.clone(),
         }))
     }
 }
@@ -186,8 +198,8 @@ struct SpanWeight {
     gaps: Vec<u32>,
     ordered: bool,
     window: Option<u32>,
-    /// Each slot's, shared by the scorers of a segment.
-    lists: SharedTermLists,
+    /// Each slot's, shared by the scorers of a segment ([`SpanQuery::term_lists`]).
+    lists: Arc<SharedTermLists>,
 }
 
 impl SpanWeight {
