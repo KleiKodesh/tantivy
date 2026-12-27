@@ -1,0 +1,506 @@
+//! The best documents of a query scored by a sum of clauses, without scoring the others.
+
+use std::ops::Range;
+
+use crate::query::Scorer;
+use crate::{DocId, Score, TERMINATED};
+
+/// A score of two parts compared one after the other: the higher `tier` first, then the higher
+/// `rest`. What clauses add to a document is summed part by part, in the order of the clauses, so
+/// a document's score is the same to the bit however it was found.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TieredScore {
+    /// Compared first.
+    pub tier: Score,
+    /// Compared within a tier.
+    pub rest: Score,
+}
+
+impl TieredScore {
+    /// The sum of `scores`, added up in their order. With each score at most another's, the sum is
+    /// at most the other's (a rounded sum of floats never goes down when a term goes up).
+    fn sum(scores: impl Iterator<Item = TieredScore>) -> TieredScore {
+        scores.fold(TieredScore::default(), |sum, score| TieredScore {
+            tier: sum.tier + score.tier,
+            rest: sum.rest + score.rest,
+        })
+    }
+}
+
+/// One clause of a score: the documents it adds something to, and how much.
+pub trait ScoreClause: Send {
+    /// About how many documents it is read for when they are sought one after the other.
+    fn cost(&self) -> u64;
+
+    /// The most it adds to any document, part by part. (A document it does not hold gets 0, so a
+    /// part below 0 counts as 0.)
+    fn bound(&self) -> TieredScore;
+
+    /// The first document at or after `target` it may add something to, or [`TERMINATED`]. The
+    /// targets of this and [`score`](Self::score) together never go down.
+    fn seek(&mut self, target: DocId) -> DocId;
+
+    /// What it adds to `doc`: 0 when it does not hold it.
+    fn score(&mut self, doc: DocId) -> TieredScore;
+
+    /// True when a score takes much longer than telling whether a document matches the query (it
+    /// reads positions): it is asked last.
+    fn is_slow(&self) -> bool {
+        false
+    }
+}
+
+/// The best documents found so far, and with them what a further one needs. Several scans may fill
+/// the same places: what is needed may go up at any time, never down.
+pub trait FirstPlaces {
+    /// Whether a document at or after `doc` that scores at most `bound` may still take a place.
+    fn admits(&self, doc: DocId, bound: TieredScore) -> bool;
+
+    /// Whether `doc`, which matches the query, counts at all (deleted documents, filters).
+    fn keeps(&mut self, doc: DocId) -> bool;
+
+    /// Takes `doc`, which is kept, if its score still has a place. Returns whether what a further
+    /// document needs went up.
+    fn offer(&mut self, doc: DocId, score: TieredScore) -> bool;
+
+    /// True ends the scan (asked every now and then).
+    fn is_stopped(&self) -> bool {
+        false
+    }
+}
+
+/// Documents passed between two looks at what the places need by now and whether to stop.
+const STEPS_PER_LOOK: u32 = 1024;
+
+/// Which documents can still take a place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Candidates {
+    /// Every one the query matches.
+    All,
+    /// Those of a clause other than this many, the costliest: these alone do not reach a place.
+    Without(usize),
+    None,
+}
+
+/// A scan of one segment for the first places of a query whose score is a sum of clauses.
+///
+/// The clauses do not decide what matches: the query's own scorer does. Once the places are taken,
+/// a document must beat the last of them. The costliest clauses whose bounds together do not reach
+/// that are left out (as MaxScore does): only the documents of the others are looked at. Such a
+/// document is given up as soon as the clauses asked so far, and the bounds of the others, do not
+/// reach a place.
+///
+/// Unlike [Block-WAND](crate::query::Weight::for_each_pruning), the scores are summed in the order
+/// of the clauses, equal scores are left to the places to order, and a clause is anything with a
+/// bound. No block maxima are used: they are exact only for the statistics of their own segment.
+pub struct PrunedScan {
+    query: Box<dyn Scorer>,
+    clauses: Vec<Box<dyn ScoreClause>>,
+    /// The first clauses, this many, count only for the documents of this scorer.
+    gate: Option<(Box<dyn Scorer>, usize)>,
+    /// Per clause.
+    bounds: Vec<TieredScore>,
+    /// The clauses, the costliest first, and each one's place there.
+    by_cost: Vec<usize>,
+    cost_place: Vec<usize>,
+    /// The clauses in the order a document is asked for them: those not slow, then the slow ones,
+    /// the highest bound first.
+    quick: Vec<usize>,
+    slow: Vec<usize>,
+    /// Per clause: what it adds to the current document, or its bound until it is asked.
+    scores: Vec<TieredScore>,
+}
+
+fn seek(scorer: &mut dyn Scorer, target: DocId) -> DocId {
+    if scorer.doc() < target {
+        scorer.seek(target)
+    } else {
+        scorer.doc()
+    }
+}
+
+impl PrunedScan {
+    /// Scans for the documents of `query`, each scored by the sum of `clauses`.
+    pub fn new(query: Box<dyn Scorer>, clauses: Vec<Box<dyn ScoreClause>>) -> PrunedScan {
+        let bounds: Vec<TieredScore> = clauses
+            .iter()
+            .map(|clause| {
+                let bound = clause.bound();
+                TieredScore {
+                    tier: bound.tier.max(0.0),
+                    rest: bound.rest.max(0.0),
+                }
+            })
+            .collect();
+        let costs: Vec<u64> = clauses.iter().map(|clause| clause.cost()).collect();
+        let mut by_cost: Vec<usize> = (0..clauses.len()).collect();
+        by_cost.sort_by_key(|&clause| std::cmp::Reverse(costs[clause]));
+        let mut cost_place = vec![0; clauses.len()];
+        for (place, &clause) in by_cost.iter().enumerate() {
+            cost_place[clause] = place;
+        }
+        let mut asked: Vec<usize> = (0..clauses.len()).collect();
+        asked.sort_by(|&left, &right| {
+            let (a, b) = (bounds[left], bounds[right]);
+            b.tier
+                .total_cmp(&a.tier)
+                .then(b.rest.total_cmp(&a.rest))
+                .then(costs[left].cmp(&costs[right]))
+        });
+        let (slow, quick) = asked
+            .into_iter()
+            .partition(|&clause| clauses[clause].is_slow());
+        PrunedScan {
+            query,
+            gate: None,
+            scores: bounds.clone(),
+            bounds,
+            by_cost,
+            cost_place,
+            quick,
+            slow,
+            clauses,
+        }
+    }
+
+    /// The first `clauses` clauses count only for the documents of `gate` (a query with
+    /// alternatives, each scored by clauses of its own).
+    pub fn with_gate(mut self, gate: Box<dyn Scorer>, clauses: usize) -> PrunedScan {
+        debug_assert!(clauses <= self.clauses.len());
+        self.gate = Some((gate, clauses));
+        self
+    }
+
+    /// Offers `places` every document of `range` that can take one. A scan runs over several ranges
+    /// in ascending order.
+    pub fn run(&mut self, range: Range<DocId>, places: &mut dyn FirstPlaces) {
+        let mut doc = range.start;
+        let mut candidates = self.candidates(doc, places);
+        let mut steps = 0;
+        while doc < range.end {
+            steps += 1;
+            if steps == STEPS_PER_LOOK {
+                steps = 0;
+                if places.is_stopped() {
+                    return;
+                }
+                candidates = self.candidates(doc, places);
+            }
+            doc = match candidates {
+                Candidates::None => return,
+                Candidates::All => seek(self.query.as_mut(), doc),
+                Candidates::Without(costliest) => self.by_cost[costliest..]
+                    .iter()
+                    .map(|&clause| self.clauses[clause].seek(doc))
+                    .min()
+                    .unwrap_or(TERMINATED),
+            };
+            if doc >= range.end {
+                return;
+            }
+            let gated = self.enter(doc);
+            if !self.ask(doc, gated, false, places) {
+                doc += 1;
+                continue;
+            }
+            let matching = seek(self.query.as_mut(), doc);
+            if matching != doc {
+                doc = matching;
+                continue;
+            }
+            if places.keeps(doc)
+                && self.ask(doc, gated, true, places)
+                && places.offer(doc, TieredScore::sum(self.scores.iter().copied()))
+            {
+                candidates = self.candidates(doc + 1, places);
+            }
+            doc += 1;
+        }
+    }
+
+    /// Which documents from `doc` on can take a place.
+    fn candidates(&self, doc: DocId, places: &dyn FirstPlaces) -> Candidates {
+        let reaches = |costliest: usize| {
+            let bounds = self.bounds.iter().zip(&self.cost_place);
+            let bounds = bounds.filter(|(_, &place)| place < costliest);
+            places.admits(doc, TieredScore::sum(bounds.map(|(bound, _)| *bound)))
+        };
+        if reaches(0) {
+            return Candidates::All;
+        }
+        // the most clauses that do not reach a place (one more clause never lowers their bound)
+        let (mut short, mut end) = (0, self.clauses.len() + 1);
+        while short + 1 < end {
+            let middle = short + (end - short) / 2;
+            if reaches(middle) {
+                end = middle;
+            } else {
+                short = middle;
+            }
+        }
+        if short == self.clauses.len() {
+            return Candidates::None;
+        }
+        Candidates::Without(short)
+    }
+
+    /// Sets `scores` to the bounds of the clauses that count for `doc`. Returns how many of the
+    /// first clauses do not.
+    fn enter(&mut self, doc: DocId) -> usize {
+        self.scores.copy_from_slice(&self.bounds);
+        let Some((gate, clauses)) = &mut self.gate else {
+            return 0;
+        };
+        if seek(gate.as_mut(), doc) == doc {
+            return 0;
+        }
+        self.scores[..*clauses].fill(TieredScore::default());
+        *clauses
+    }
+
+    /// Asks the slow clauses, or the others, for their scores of `doc` (the first `gated` do not
+    /// count). False as soon as it can't take a place.
+    fn ask(&mut self, doc: DocId, gated: usize, slow: bool, places: &dyn FirstPlaces) -> bool {
+        let asked = if slow { &self.slow } else { &self.quick };
+        for (at, &clause) in asked.iter().enumerate() {
+            if clause >= gated {
+                self.scores[clause] = self.clauses[clause].score(doc);
+            }
+            // (after 1, 2, 4, ... clauses: each look adds up all of them)
+            if (at + 1).is_power_of_two() || at + 1 == asked.len() {
+                let bound = TieredScore::sum(self.scores.iter().copied());
+                if !places.admits(doc, bound) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    use super::*;
+    use crate::query::{ConstScorer, VecDocSet};
+
+    struct ListClause {
+        docs: Vec<(DocId, TieredScore)>,
+        at: usize,
+        bound: TieredScore,
+        slow: bool,
+    }
+
+    impl ListClause {
+        fn new(docs: Vec<(DocId, TieredScore)>) -> ListClause {
+            let highest = |part: fn(&TieredScore) -> Score| {
+                let parts = docs.iter().map(|(_, score)| part(score));
+                parts.fold(Score::NEG_INFINITY, Score::max)
+            };
+            ListClause {
+                bound: score(highest(|score| score.tier), highest(|score| score.rest)),
+                docs,
+                at: 0,
+                slow: false,
+            }
+        }
+    }
+
+    impl ScoreClause for ListClause {
+        fn cost(&self) -> u64 {
+            self.docs.len() as u64
+        }
+        fn bound(&self) -> TieredScore {
+            self.bound
+        }
+        fn seek(&mut self, target: DocId) -> DocId {
+            while self.docs.get(self.at).is_some_and(|&(doc, _)| doc < target) {
+                self.at += 1;
+            }
+            self.docs.get(self.at).map_or(TERMINATED, |&(doc, _)| doc)
+        }
+        fn score(&mut self, doc: DocId) -> TieredScore {
+            if self.seek(doc) == doc {
+                self.docs[self.at].1
+            } else {
+                TieredScore::default()
+            }
+        }
+        fn is_slow(&self) -> bool {
+            self.slow
+        }
+    }
+
+    /// The best `size` documents, equal scores in the order of the documents.
+    struct Best {
+        size: usize,
+        places: Vec<(DocId, TieredScore)>,
+        dropped: Option<DocId>,
+        looked_at: usize,
+    }
+
+    fn order(left: &(DocId, TieredScore), right: &(DocId, TieredScore)) -> Ordering {
+        let (a, b) = (left.1, right.1);
+        b.tier
+            .total_cmp(&a.tier)
+            .then(b.rest.total_cmp(&a.rest))
+            .then(left.0.cmp(&right.0))
+    }
+
+    impl Best {
+        fn new(size: usize, dropped: Option<DocId>) -> Best {
+            Best {
+                size,
+                places: Vec::new(),
+                dropped,
+                looked_at: 0,
+            }
+        }
+    }
+
+    impl FirstPlaces for Best {
+        fn admits(&self, doc: DocId, bound: TieredScore) -> bool {
+            self.places.len() < self.size
+                || order(&(doc, bound), self.places.last().unwrap()) == Ordering::Less
+        }
+        fn keeps(&mut self, doc: DocId) -> bool {
+            self.looked_at += 1;
+            self.dropped.is_none_or(|every| doc % every != 0)
+        }
+        fn offer(&mut self, doc: DocId, score: TieredScore) -> bool {
+            let place = (doc, score);
+            let at = self
+                .places
+                .partition_point(|other| order(other, &place) == Ordering::Less);
+            self.places.insert(at, place);
+            self.places.truncate(self.size);
+            self.places.len() == self.size
+        }
+    }
+
+    fn score(tier: Score, rest: Score) -> TieredScore {
+        TieredScore { tier, rest }
+    }
+
+    fn scorer(docs: Vec<DocId>) -> Box<dyn Scorer> {
+        Box::new(ConstScorer::new(VecDocSet::from(docs), 1.0))
+    }
+
+    #[test]
+    fn finds_the_best_of_all_documents() {
+        let mut random = StdRng::seed_from_u64(75);
+        let tiers = [0.0, 1.0, 1.0, 30.0, 1000.0, -2.0];
+        // (sums that depend on the order they are added up in)
+        let rests = [0.0, 0.0, 0.1, 0.7, 3.3, 1e-7, 2.9e6, -0.3];
+        for round in 0..400 {
+            let max_doc: DocId = random.random_range(1..3000);
+            let mut some = |one_in: u32| -> Vec<DocId> {
+                (0..max_doc)
+                    .filter(|_| random.random_range(0..one_in) == 0)
+                    .collect()
+            };
+            let query = some([1, 2, 10][round % 3]);
+            let gate = some(2);
+            let lists: Vec<Vec<DocId>> = (0..round % 9)
+                .map(|clause| some([1, 3, 20, 300][(round + clause) % 4]))
+                .collect();
+            let clauses: Vec<Vec<(DocId, TieredScore)>> = lists
+                .into_iter()
+                .map(|docs| {
+                    let tier = tiers[random.random_range(0..tiers.len())];
+                    let same = random.random_bool(0.5);
+                    let rest = rests[random.random_range(0..rests.len())];
+                    let docs = docs.into_iter();
+                    docs.map(|doc| match same {
+                        true => (doc, score(tier, rest)),
+                        false => (doc, score(tier, rests[random.random_range(0..rests.len())])),
+                    })
+                    .collect()
+                })
+                .collect();
+            let gated = match round % 2 {
+                0 => 0,
+                _ => random.random_range(0..=clauses.len()),
+            };
+            let dropped = [None, Some(3)][round / 2 % 2];
+            let size = [1, 7, 100, 5000][round / 4 % 4];
+            // ranges with documents left out between them
+            let cuts = [0, max_doc / 4, max_doc / 3, max_doc];
+            let ranges = [cuts[0]..cuts[1], cuts[2]..cuts[3]];
+
+            let mut expected: Vec<(DocId, TieredScore)> = query
+                .iter()
+                .copied()
+                .filter(|doc| ranges.iter().any(|range| range.contains(doc)))
+                .filter(|doc| dropped.is_none_or(|every| doc % every != 0))
+                .map(|doc| {
+                    let in_gate = gate.binary_search(&doc).is_ok();
+                    let scores = clauses.iter().enumerate().map(|(at, docs)| {
+                        let found = docs.binary_search_by_key(&doc, |&(doc, _)| doc);
+                        match found {
+                            Ok(place) if at >= gated || in_gate => docs[place].1,
+                            _ => TieredScore::default(),
+                        }
+                    });
+                    (doc, TieredScore::sum(scores))
+                })
+                .collect();
+            expected.sort_by(order);
+            expected.truncate(size);
+
+            let clauses: Vec<Box<dyn ScoreClause>> = clauses
+                .into_iter()
+                .enumerate()
+                .map(|(at, docs)| {
+                    let slow = at % 3 == 2;
+                    let clause = ListClause::new(docs);
+                    Box::new(ListClause { slow, ..clause }) as Box<dyn ScoreClause>
+                })
+                .collect();
+            let mut scan = PrunedScan::new(scorer(query), clauses);
+            if gated > 0 {
+                scan = scan.with_gate(scorer(gate), gated);
+            }
+            let mut best = Best::new(size, dropped);
+            for range in ranges {
+                scan.run(range, &mut best);
+            }
+            let bits = |places: &[(DocId, TieredScore)]| -> Vec<(DocId, u32, u32)> {
+                let bits = |&(doc, score): &(DocId, TieredScore)| {
+                    (doc, score.tier.to_bits(), score.rest.to_bits())
+                };
+                places.iter().map(bits).collect()
+            };
+            assert_eq!(bits(&best.places), bits(&expected), "round {round}");
+        }
+    }
+
+    #[test]
+    fn looks_only_at_documents_that_can_take_a_place() {
+        let all = || scorer((0..100_000).collect());
+        let clause = |every: usize, tier: Score| -> Box<dyn ScoreClause> {
+            let docs = (0..100_000).step_by(every);
+            Box::new(ListClause::new(
+                docs.map(|doc| (doc, score(tier, 0.0))).collect(),
+            ))
+        };
+        let looked_at = |clauses| {
+            let mut best = Best::new(10, None);
+            PrunedScan::new(all(), clauses).run(0..100_000, &mut best);
+            assert_eq!(best.places.len(), 10);
+            best.looked_at
+        };
+        // no score, or the same for all: the first documents
+        assert_eq!(looked_at(Vec::new()), 10);
+        assert_eq!(looked_at(vec![clause(1, 1.0)]), 10);
+        // a clause of one document in 1000: its documents alone, until they fill the places
+        assert_eq!(looked_at(vec![clause(1, 1.0), clause(1000, 100.0)]), 19);
+        // the two clauses that matter meet in one document in 2000
+        let clauses = vec![clause(1, 1.0), clause(1000, 100.0), clause(80, 10.0)];
+        assert!(looked_at(clauses) < 60);
+    }
+}
