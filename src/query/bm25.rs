@@ -185,6 +185,15 @@ impl Bm25Weight {
         self.score(255u8, 2_013_265_944)
     }
 
+    /// A score no document reaches, whatever its length and term frequency.
+    ///
+    /// [`max_score`](Self::max_score) is a little lower than a few scores can be: lengths are stored
+    /// rounded down, so a document that repeats one term over and over counts as shorter than its
+    /// term frequency.
+    pub fn score_bound(&self) -> Score {
+        self.weight
+    }
+
     #[inline]
     pub(crate) fn tf_factor(&self, fieldnorm_id: u8, term_freq: u32) -> Score {
         let term_freq = term_freq as Score;
@@ -229,12 +238,26 @@ impl Bm25Weight {
 #[cfg(test)]
 mod tests {
 
-    use super::idf;
+    use super::{idf, Bm25Weight};
+    use crate::fieldnorm::FieldNormReader;
     use crate::{assert_nearly_equals, Score};
 
     #[test]
     fn test_idf() {
         let score: Score = 2.0;
         assert_nearly_equals!(idf(1, 2), score.ln());
+    }
+
+    #[test]
+    fn no_score_passes_the_bound() {
+        let weight = Bm25Weight::for_one_term(10, 1000, 5.0);
+        // a document of 1000 times the term and one more word
+        let score = weight.score(FieldNormReader::fieldnorm_to_id(1001), 1000);
+        assert!(score > weight.max_score());
+        for fieldnorm_id in 0..=255 {
+            for term_freq in [1, 2, 1000, u32::MAX] {
+                assert!(weight.score(fieldnorm_id, term_freq) <= weight.score_bound());
+            }
+        }
     }
 }

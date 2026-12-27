@@ -261,6 +261,10 @@ where
         self.docsets.iter().map(|docset| docset.cost()).sum()
     }
 
+    fn reads_to_first(&self) -> bool {
+        self.docsets.iter().any(|docset| docset.reads_to_first())
+    }
+
     // TODO Also implement `count` with deletes efficiently.
     fn count_including_deleted(&mut self) -> u32 {
         if self.doc == TERMINATED {

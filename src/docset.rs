@@ -168,6 +168,14 @@ pub trait DocSet: Send {
         self.size_hint() as u64
     }
 
+    /// Whether building it may have read documents it does not hold, up to its first one: an
+    /// intersection, a phrase or an exclusion looks for it, while the postings of a term or of a
+    /// union of terms start there. A caller that builds one per range of documents pays that each
+    /// time. True where it is not known.
+    fn reads_to_first(&self) -> bool {
+        true
+    }
+
     /// Fills a bitmask representing which documents in `[min_doc, min_doc + BLOCK_WINDOW)` are
     /// present in this docset.
     ///
@@ -276,6 +284,10 @@ impl DocSet for &mut dyn DocSet {
         (**self).cost()
     }
 
+    fn reads_to_first(&self) -> bool {
+        (**self).reads_to_first()
+    }
+
     fn count(&mut self, alive_bitset: &AliveBitSet) -> u32 {
         (**self).count(alive_bitset)
     }
@@ -328,6 +340,11 @@ impl<TDocSet: DocSet + ?Sized> DocSet for Box<TDocSet> {
     fn cost(&self) -> u64 {
         let unboxed: &TDocSet = self.borrow();
         unboxed.cost()
+    }
+
+    fn reads_to_first(&self) -> bool {
+        let unboxed: &TDocSet = self.borrow();
+        unboxed.reads_to_first()
     }
 
     fn count(&mut self, alive_bitset: &AliveBitSet) -> u32 {

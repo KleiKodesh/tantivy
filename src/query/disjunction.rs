@@ -156,6 +156,21 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> DocSet
         self.current_doc
     }
 
+    /// The clauses before `target` seek it: the documents between are not read.
+    fn seek(&mut self, target: DocId) -> DocId {
+        if self.current_doc >= target {
+            return self.current_doc;
+        }
+        let mut chains = std::mem::take(&mut self.chains).into_vec();
+        for chain in &mut chains {
+            if chain.doc() < target {
+                chain.seek(target);
+            }
+        }
+        self.chains = BinaryHeap::from(chains);
+        self.advance()
+    }
+
     #[inline]
     fn doc(&self) -> DocId {
         self.current_doc
@@ -169,12 +184,9 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> DocSet
             .unwrap_or(0u32)
     }
 
+    /// The documents of all its clauses: it reads every one of them.
     fn cost(&self) -> u64 {
-        self.chains
-            .iter()
-            .map(|docset| docset.cost())
-            .max()
-            .unwrap_or(0u64)
+        self.chains.iter().map(|docset| docset.cost()).sum()
     }
 }
 
@@ -355,5 +367,47 @@ mod tests {
         assert_eq!(scorer.score(), 3.0);
         assert_eq!(scorer.advance(), 3);
         assert_eq!(scorer.score(), 2.0);
+    }
+    #[test]
+    fn test_cost_and_first_doc() {
+        let clause = |docs: Vec<DocId>| ConstScorer::new(VecDocSet::from(docs), 1.0);
+        let clauses = [vec![1, 5], vec![2, 5, 6], vec![5]].map(clause);
+        let scorer = Disjunction::new(clauses, DoNothingCombiner, 2);
+        assert_eq!(scorer.doc(), 5);
+        assert!(scorer.reads_to_first());
+        assert_eq!(scorer.cost(), 6);
+    }
+    #[test]
+    fn test_seek() {
+        let lists: [Vec<DocId>; 3] = [
+            (0..300).step_by(2).collect(),
+            (0..300).step_by(3).collect(),
+            (0..200).step_by(5).collect(),
+        ];
+        let matching = conjunct(&lists, 2);
+        let scorer = || {
+            let clauses = lists.iter().cloned().map(VecDocSet::from);
+            let clauses = clauses.map(|docs| ConstScorer::new(docs, 1.0));
+            Disjunction::new(clauses, SumCombiner::default(), 2)
+        };
+        let score = |doc: DocId| lists.iter().filter(|docs| docs.contains(&doc)).count() as Score;
+        for step in [1, 2, 7, 50, 301] {
+            let mut scorer = scorer();
+            for target in (0..400).step_by(step) {
+                let at = matching.partition_point(|&doc| doc < target.max(scorer.doc()));
+                let expected = matching.get(at).copied().unwrap_or(TERMINATED);
+                assert_eq!(scorer.seek(target), expected, "{target} by {step}");
+                assert_eq!(scorer.doc(), expected);
+                if expected == TERMINATED {
+                    break;
+                }
+                assert_eq!(scorer.score(), score(expected));
+                // on from there
+                if target % 3 == 0 {
+                    let next = matching.get(at + 1).copied().unwrap_or(TERMINATED);
+                    assert_eq!(scorer.advance(), next);
+                }
+            }
+        }
     }
 }

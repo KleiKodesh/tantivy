@@ -133,6 +133,10 @@ impl DocSet for TermScorer {
         self.postings.size_hint()
     }
 
+    fn reads_to_first(&self) -> bool {
+        self.postings.reads_to_first()
+    }
+
     // TODO
     // It is probably possible to optimize fill_bitset_block for TermScorer,
     // working directly with the blocks, enabling vectorization.
