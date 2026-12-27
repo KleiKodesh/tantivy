@@ -48,6 +48,12 @@ pub trait ScoreClause: Send {
     fn is_slow(&self) -> bool {
         false
     }
+
+    /// True when it adds its bound to every document it counts for: it is asked for neither
+    /// documents nor scores.
+    fn holds_all(&self) -> bool {
+        false
+    }
 }
 
 /// The best documents found so far, and with them what a further one needs. Several scans may fill
@@ -65,6 +71,12 @@ pub trait FirstPlaces {
 
     /// True ends the scan (asked every now and then).
     fn is_stopped(&self) -> bool {
+        false
+    }
+
+    /// True as long as every kept document has a place, whatever its score: the bounds are not
+    /// looked at.
+    fn is_open(&self) -> bool {
         false
     }
 }
@@ -100,15 +112,19 @@ pub struct PrunedScan {
     gate: Option<(Box<dyn Scorer>, usize)>,
     /// Per clause.
     bounds: Vec<TieredScore>,
-    /// The clauses, the costliest first, and each one's place there.
+    /// The clauses that hold all documents, and what they add.
+    constant: Vec<(usize, TieredScore)>,
+    /// The others, the costliest first, and each one's place there.
     by_cost: Vec<usize>,
-    cost_place: Vec<usize>,
+    cost_place: Vec<Option<usize>>,
     /// The clauses in the order a document is asked for them: those not slow, then the slow ones,
     /// the highest bound first.
     quick: Vec<usize>,
     slow: Vec<usize>,
     /// Per clause: what it adds to the current document, or its bound until it is asked.
     scores: Vec<TieredScore>,
+    /// Documents passed since the last look at the places.
+    steps: u32,
 }
 
 fn seek(scorer: &mut dyn Scorer, target: DocId) -> DocId {
@@ -133,13 +149,18 @@ impl PrunedScan {
             })
             .collect();
         let costs: Vec<u64> = clauses.iter().map(|clause| clause.cost()).collect();
-        let mut by_cost: Vec<usize> = (0..clauses.len()).collect();
+        let (constant, mut asked): (Vec<usize>, Vec<usize>) =
+            (0..clauses.len()).partition(|&clause| clauses[clause].holds_all());
+        let constant = constant
+            .into_iter()
+            .map(|clause| (clause, clauses[clause].bound()))
+            .collect();
+        let mut by_cost = asked.clone();
         by_cost.sort_by_key(|&clause| std::cmp::Reverse(costs[clause]));
-        let mut cost_place = vec![0; clauses.len()];
+        let mut cost_place = vec![None; clauses.len()];
         for (place, &clause) in by_cost.iter().enumerate() {
-            cost_place[clause] = place;
+            cost_place[clause] = Some(place);
         }
-        let mut asked: Vec<usize> = (0..clauses.len()).collect();
         asked.sort_by(|&left, &right| {
             let (a, b) = (bounds[left], bounds[right]);
             b.tier
@@ -155,11 +176,13 @@ impl PrunedScan {
             gate: None,
             scores: bounds.clone(),
             bounds,
+            constant,
             by_cost,
             cost_place,
             quick,
             slow,
             clauses,
+            steps: 0,
         }
     }
 
@@ -171,23 +194,38 @@ impl PrunedScan {
         self
     }
 
+    /// About how many documents a scan from `doc` on reads, by what the places need now.
+    pub fn cost(&self, doc: DocId, places: &dyn FirstPlaces) -> u64 {
+        match self.candidates(doc, places) {
+            Candidates::None => 0,
+            Candidates::All => self.query.cost(),
+            Candidates::Without(costliest) => {
+                let clauses = self.by_cost[costliest..].iter();
+                let costs = clauses.map(|&clause| self.clauses[clause].cost());
+                costs.fold(0, u64::saturating_add).min(self.query.cost())
+            }
+        }
+    }
+
     /// Offers `places` every document of `range` that can take one. A scan runs over several ranges
     /// in ascending order.
-    pub fn run(&mut self, range: Range<DocId>, places: &mut dyn FirstPlaces) {
+    ///
+    /// Returns the first document that may still take a place: before the end of `range` only when
+    /// the places stopped the scan (it goes on from there), [`TERMINATED`] when there is none.
+    pub fn run(&mut self, range: Range<DocId>, places: &mut dyn FirstPlaces) -> DocId {
         let mut doc = range.start;
         let mut candidates = self.candidates(doc, places);
-        let mut steps = 0;
         while doc < range.end {
-            steps += 1;
-            if steps == STEPS_PER_LOOK {
-                steps = 0;
+            self.steps += 1;
+            if self.steps >= STEPS_PER_LOOK {
+                self.steps = 0;
                 if places.is_stopped() {
-                    return;
+                    return doc;
                 }
                 candidates = self.candidates(doc, places);
             }
             doc = match candidates {
-                Candidates::None => return,
+                Candidates::None => return TERMINATED,
                 Candidates::All => seek(self.query.as_mut(), doc),
                 Candidates::Without(costliest) => self.by_cost[costliest..]
                     .iter()
@@ -196,7 +234,7 @@ impl PrunedScan {
                     .unwrap_or(TERMINATED),
             };
             if doc >= range.end {
-                return;
+                return doc;
             }
             let gated = self.enter(doc);
             if !self.ask(doc, gated, false, places) {
@@ -216,20 +254,21 @@ impl PrunedScan {
             }
             doc += 1;
         }
+        doc
     }
 
     /// Which documents from `doc` on can take a place.
     fn candidates(&self, doc: DocId, places: &dyn FirstPlaces) -> Candidates {
         let reaches = |costliest: usize| {
             let bounds = self.bounds.iter().zip(&self.cost_place);
-            let bounds = bounds.filter(|(_, &place)| place < costliest);
+            let bounds = bounds.filter(|(_, place)| place.is_none_or(|place| place < costliest));
             places.admits(doc, TieredScore::sum(bounds.map(|(bound, _)| *bound)))
         };
         if reaches(0) {
             return Candidates::All;
         }
         // the most clauses that do not reach a place (one more clause never lowers their bound)
-        let (mut short, mut end) = (0, self.clauses.len() + 1);
+        let (mut short, mut end) = (0, self.by_cost.len() + 1);
         while short + 1 < end {
             let middle = short + (end - short) / 2;
             if reaches(middle) {
@@ -238,7 +277,7 @@ impl PrunedScan {
                 short = middle;
             }
         }
-        if short == self.clauses.len() {
+        if short == self.by_cost.len() {
             return Candidates::None;
         }
         Candidates::Without(short)
@@ -248,6 +287,9 @@ impl PrunedScan {
     /// first clauses do not.
     fn enter(&mut self, doc: DocId) -> usize {
         self.scores.copy_from_slice(&self.bounds);
+        for &(clause, score) in &self.constant {
+            self.scores[clause] = score;
+        }
         let Some((gate, clauses)) = &mut self.gate else {
             return 0;
         };
@@ -262,12 +304,13 @@ impl PrunedScan {
     /// count). False as soon as it can't take a place.
     fn ask(&mut self, doc: DocId, gated: usize, slow: bool, places: &dyn FirstPlaces) -> bool {
         let asked = if slow { &self.slow } else { &self.quick };
+        let open = places.is_open();
         for (at, &clause) in asked.iter().enumerate() {
             if clause >= gated {
                 self.scores[clause] = self.clauses[clause].score(doc);
             }
             // (after 1, 2, 4, ... clauses: each look adds up all of them)
-            if (at + 1).is_power_of_two() || at + 1 == asked.len() {
+            if !open && ((at + 1).is_power_of_two() || at + 1 == asked.len()) {
                 let bound = TieredScore::sum(self.scores.iter().copied());
                 if !places.admits(doc, bound) {
                     return false;
@@ -293,6 +336,7 @@ mod tests {
         at: usize,
         bound: TieredScore,
         slow: bool,
+        holds_all: bool,
     }
 
     impl ListClause {
@@ -306,6 +350,7 @@ mod tests {
                 docs,
                 at: 0,
                 slow: false,
+                holds_all: false,
             }
         }
     }
@@ -332,6 +377,9 @@ mod tests {
         }
         fn is_slow(&self) -> bool {
             self.slow
+        }
+        fn holds_all(&self) -> bool {
+            self.holds_all
         }
     }
 
@@ -406,13 +454,17 @@ mod tests {
             let query = some([1, 2, 10][round % 3]);
             let gate = some(2);
             let lists: Vec<Vec<DocId>> = (0..round % 9)
-                .map(|clause| some([1, 3, 20, 300][(round + clause) % 4]))
+                .map(|clause| match clause % 4 {
+                    3 => (0..max_doc).collect(),
+                    _ => some([1, 3, 20, 300][(round + clause) % 4]),
+                })
                 .collect();
             let clauses: Vec<Vec<(DocId, TieredScore)>> = lists
                 .into_iter()
-                .map(|docs| {
+                .enumerate()
+                .map(|(at, docs)| {
                     let tier = tiers[random.random_range(0..tiers.len())];
-                    let same = random.random_bool(0.5);
+                    let same = at % 4 == 3 || random.random_bool(0.5);
                     let rest = rests[random.random_range(0..rests.len())];
                     let docs = docs.into_iter();
                     docs.map(|doc| match same {
@@ -456,9 +508,12 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(at, docs)| {
-                    let slow = at % 3 == 2;
-                    let clause = ListClause::new(docs);
-                    Box::new(ListClause { slow, ..clause }) as Box<dyn ScoreClause>
+                    // (every fourth holds all documents, with one score)
+                    Box::new(ListClause {
+                        slow: at % 3 == 2,
+                        holds_all: at % 4 == 3,
+                        ..ListClause::new(docs)
+                    }) as Box<dyn ScoreClause>
                 })
                 .collect();
             let mut scan = PrunedScan::new(scorer(query), clauses);
@@ -477,6 +532,46 @@ mod tests {
             };
             assert_eq!(bits(&best.places), bits(&expected), "round {round}");
         }
+    }
+
+    /// Places that stop the scan at every look.
+    struct Halting(Best);
+
+    impl FirstPlaces for Halting {
+        fn admits(&self, doc: DocId, bound: TieredScore) -> bool {
+            self.0.admits(doc, bound)
+        }
+        fn keeps(&mut self, doc: DocId) -> bool {
+            self.0.keeps(doc)
+        }
+        fn offer(&mut self, doc: DocId, score: TieredScore) -> bool {
+            self.0.offer(doc, score)
+        }
+        fn is_stopped(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn goes_on_where_it_was_stopped() {
+        let docs = || (0..10_000).map(|doc| (doc, score((doc * 7919 % 10_007) as Score, 0.0)));
+        let scan = || {
+            let clause = Box::new(ListClause::new(docs().collect()));
+            PrunedScan::new(scorer((0..10_000).collect()), vec![clause])
+        };
+        let mut whole = Best::new(50, None);
+        assert!(scan().run(0..10_000, &mut whole) >= 10_000);
+        let (mut halting, mut scan) = (Halting(Best::new(50, None)), scan());
+        let (mut doc, mut stops) = (0, 0);
+        loop {
+            doc = scan.run(doc..10_000, &mut halting);
+            if doc >= 10_000 {
+                break;
+            }
+            stops += 1;
+        }
+        assert!(stops > 1);
+        assert_eq!(halting.0.places, whole.places);
     }
 
     #[test]
