@@ -75,7 +75,62 @@ fn decode_vint_block(
     }
 }
 
-fn split_into_skips_and_postings(
+/// Decodes the block `info` describes. `data` starts at the block; `doc_offset` is the last doc of
+/// the block before it (0: none).
+pub(crate) fn decode_block(
+    info: BlockInfo,
+    data: &[u8],
+    doc_offset: DocId,
+    doc_decoder: &mut BlockDecoder,
+    freq_decoder_opt: Option<&mut BlockDecoder>,
+) {
+    match info {
+        BlockInfo::BitPacked {
+            doc_num_bits,
+            strict_delta_encoded,
+            tf_num_bits,
+            ..
+        } => decode_bitpacked_block(
+            doc_decoder,
+            freq_decoder_opt,
+            data,
+            doc_offset,
+            doc_num_bits,
+            tf_num_bits,
+            strict_delta_encoded,
+        ),
+        BlockInfo::VInt { num_docs } => decode_vint_block(
+            doc_decoder,
+            freq_decoder_opt,
+            data,
+            doc_offset,
+            num_docs as usize,
+        ),
+    }
+}
+
+/// What the list of a term in `doc_freq` docs, with `skip_len` bytes of skip data, was written
+/// with, in a field indexed with `record_option`.
+///
+/// The field might be encoded with frequency, but this term in particular isn't. This can happen
+/// for JSON field with term frequencies:
+/// - text terms are encoded with term freqs.
+/// - numerical terms are encoded without term freqs.
+pub(crate) fn written_option(
+    doc_freq: u32,
+    skip_len: usize,
+    record_option: IndexRecordOption,
+) -> IndexRecordOption {
+    let block_count = doc_freq as usize / COMPRESSION_BLOCK_SIZE;
+    // 8 is the minimum size of a block with frequency (can be more if pos are stored too)
+    if skip_len < 8 * block_count {
+        IndexRecordOption::Basic
+    } else {
+        record_option
+    }
+}
+
+pub(crate) fn split_into_skips_and_postings(
     doc_freq: u32,
     mut bytes: OwnedBytes,
 ) -> io::Result<(Option<OwnedBytes>, OwnedBytes)> {
@@ -118,16 +173,7 @@ impl BlockSegmentPostings {
         let (skip_data_opt, postings_data) = split_into_skips_and_postings(doc_freq, bytes)?;
         let skip_reader = match skip_data_opt {
             Some(skip_data) => {
-                let block_count = doc_freq as usize / COMPRESSION_BLOCK_SIZE;
-                // 8 is the minimum size of a block with frequency (can be more if pos are stored
-                // too)
-                if skip_data.len() < 8 * block_count {
-                    // the field might be encoded with frequency, but this term in particular isn't.
-                    // This can happen for JSON field with term frequencies:
-                    // - text terms are encoded with term freqs.
-                    // - numerical terms are encoded without term freqs.
-                    record_option = IndexRecordOption::Basic;
-                }
+                record_option = written_option(doc_freq, skip_data.len(), record_option);
                 SkipReader::new(skip_data, doc_freq, record_option)
             }
             None => SkipReader::new(OwnedBytes::empty(), doc_freq, record_option),
@@ -358,49 +404,22 @@ impl BlockSegmentPostings {
         if self.block_is_loaded() {
             return;
         }
-        let offset = self.skip_reader.byte_offset();
-        match self.skip_reader.block_info() {
-            BlockInfo::BitPacked {
-                doc_num_bits,
-                strict_delta_encoded,
-                tf_num_bits,
-                ..
-            } => {
-                decode_bitpacked_block(
-                    &mut self.doc_decoder,
-                    if let FreqReadingOption::ReadFreq = self.freq_reading_option {
-                        Some(&mut self.freq_decoder)
-                    } else {
-                        None
-                    },
-                    &self.data.as_slice()[offset..],
-                    self.skip_reader.last_doc_in_previous_block,
-                    doc_num_bits,
-                    tf_num_bits,
-                    strict_delta_encoded,
-                );
-            }
-            BlockInfo::VInt { num_docs } => {
-                let data = {
-                    if num_docs == 0 {
-                        &[]
-                    } else {
-                        &self.data.as_slice()[offset..]
-                    }
-                };
-                decode_vint_block(
-                    &mut self.doc_decoder,
-                    if let FreqReadingOption::ReadFreq = self.freq_reading_option {
-                        Some(&mut self.freq_decoder)
-                    } else {
-                        None
-                    },
-                    data,
-                    self.skip_reader.last_doc_in_previous_block,
-                    num_docs as usize,
-                );
-            }
-        }
+        let info = self.skip_reader.block_info();
+        let data: &[u8] = match info {
+            BlockInfo::VInt { num_docs: 0 } => &[],
+            _ => &self.data.as_slice()[self.skip_reader.byte_offset()..],
+        };
+        let freq_decoder = match self.freq_reading_option {
+            FreqReadingOption::ReadFreq => Some(&mut self.freq_decoder),
+            _ => None,
+        };
+        decode_block(
+            info,
+            data,
+            self.skip_reader.last_doc_in_previous_block,
+            &mut self.doc_decoder,
+            freq_decoder,
+        );
         self.block_loaded = true;
     }
 

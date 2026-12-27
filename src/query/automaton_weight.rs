@@ -2,16 +2,16 @@ use std::collections::hash_map::Entry;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tantivy_fst::Automaton;
 
 use super::phrase_prefix_query::prefix_end;
-use crate::index::{InvertedIndexReader, SegmentId, SegmentReader};
-use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
-use crate::postings::BlockSegmentPostings;
+use crate::index::{InvertedIndexReader, SegmentReader};
 use crate::postings::TermInfo;
-use crate::query::{ConstScorer, Explanation, Scorer, Weight};
+use crate::query::union::{DocUnion, TermLists};
+use crate::query::{ConstScorer, Explanation, Scorer, SegmentMemo, Weight};
 use crate::schema::{Field, IndexRecordOption};
 use crate::termdict::{TermDictionary, TermStreamer, WithoutKeys, ZeroWidthChars};
 use crate::{DocId, DocSet, Score, TantivyError, TERMINATED};
@@ -35,6 +35,8 @@ pub struct MatchedTermsSink {
     matched: Arc<Mutex<BTreeSet<Vec<u8>>>>,
     // Set when an expansion cap left out matching terms (see `is_truncated`).
     truncated: Arc<std::sync::atomic::AtomicBool>,
+    // How often the terms were taken (changed under `matched`'s lock).
+    taken: Arc<AtomicU64>,
 }
 
 impl MatchedTermsSink {
@@ -47,18 +49,33 @@ impl MatchedTermsSink {
     /// (for `str` fields this is the term's UTF-8 text), sorted and
     /// deduplicated.
     pub fn take_bytes(&self) -> Vec<Vec<u8>> {
-        let mut guard = self.lock();
-        std::mem::take(&mut *guard).into_iter().collect()
+        self.take().into_iter().collect()
     }
 
     /// Drains the collected terms as strings. Terms that are not valid UTF-8
     /// are skipped.
     pub fn take_strings(&self) -> Vec<String> {
-        let mut guard = self.lock();
-        std::mem::take(&mut *guard)
+        self.take()
             .into_iter()
             .filter_map(|bytes| String::from_utf8(bytes).ok())
             .collect()
+    }
+
+    fn take(&self) -> BTreeSet<Vec<u8>> {
+        let mut guard = self.lock();
+        self.taken.fetch_add(1, Ordering::Relaxed);
+        std::mem::take(&mut *guard)
+    }
+
+    /// Adds `terms` (sorted), unless `reported` says they were added and nothing was taken since.
+    fn report(&self, terms: &[Vec<u8>], reported: &AtomicU64) {
+        let mut guard = self.lock();
+        let now = self.taken.load(Ordering::Relaxed) + 1;
+        if reported.swap(now, Ordering::Relaxed) != now {
+            // one sorted batch, not one tree insert each
+            let mut batch: BTreeSet<Vec<u8>> = terms.iter().cloned().collect();
+            guard.append(&mut batch);
+        }
     }
 
     /// Number of distinct terms collected so far.
@@ -187,13 +204,11 @@ pub struct AutomatonWeight<A> {
     term_scope: Option<TermScope>,
     // The expansion over `cap_segments`, computed by the first scorer.
     global_terms: OnceLock<crate::Result<GlobalTerms>>,
-    // Each segment's matched term infos, computed by its first scorer: the
-    // other scorers of the same segment (a count or a parallel collection
-    // builds one per doc range) take them from here instead of walking the
-    // dictionary again (issue #55 items 27, 34). Lives as long as the
-    // weight, i.e. one search; no state is kept across searches.
+    // Each segment's matched terms, read by its first scorer: the other
+    // scorers of the same segment take them from here instead of walking the
+    // dictionary again (issue #55 items 27, 34).
     // Cleared by every setter (a changed weight walks again).
-    segment_terms: Mutex<Vec<(SegmentId, Arc<SegmentTerms>)>>,
+    segment_terms: SegmentMemo<Arc<SegmentTerms>>,
 }
 
 /// One segment's walk (see `AutomatonWeight::segment_terms`): its term
@@ -203,6 +218,41 @@ struct SegmentTerms {
     infos: Vec<TermInfo>,
     keys: Option<Vec<Vec<u8>>>,
     truncated: bool,
+    // Whether the sink has the keys (see `MatchedTermsSink::report`).
+    reported: AtomicU64,
+    // The terms' posting lists, while a scorer holds them: the segment's
+    // scorers open at the same time share them (issue #75).
+    lists: Mutex<Weak<TermLists>>,
+}
+
+impl SegmentTerms {
+    fn new(infos: Vec<TermInfo>, keys: Option<Vec<Vec<u8>>>, truncated: bool) -> SegmentTerms {
+        SegmentTerms {
+            infos,
+            keys,
+            truncated,
+            reported: AtomicU64::new(0),
+            lists: Mutex::default(),
+        }
+    }
+
+    /// The terms' posting lists, for their docs alone.
+    fn lists(&self, inverted: &InvertedIndexReader, max_doc: DocId) -> io::Result<Arc<TermLists>> {
+        let lock = || self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        let held = lock().upgrade();
+        if let Some(lists) = held {
+            return Ok(lists);
+        }
+        // opened outside the lock (see `SegmentMemo::get_or_open`)
+        let lists = TermLists::open(inverted, &self.infos, IndexRecordOption::Basic, max_doc)?;
+        let lists = Arc::new(lists);
+        let mut held = lock();
+        if let Some(first) = held.upgrade() {
+            return Ok(first);
+        }
+        *held = Arc::downgrade(&lists);
+        Ok(lists)
+    }
 }
 
 /// The capped expansion over several segments.
@@ -235,7 +285,7 @@ where
             cap_segments: None,
             term_scope: None,
             global_terms: OnceLock::new(),
-            segment_terms: Mutex::new(Vec::new()),
+            segment_terms: SegmentMemo::default(),
         }
     }
 
@@ -257,14 +307,14 @@ where
             cap_segments: None,
             term_scope: None,
             global_terms: OnceLock::new(),
-            segment_terms: Mutex::new(Vec::new()),
+            segment_terms: SegmentMemo::default(),
         }
     }
 
     /// Copies every term the automaton matches into `sink` whenever a scorer
     /// is built (once per segment). See [`MatchedTermsSink`].
     pub fn set_matched_terms_sink(&mut self, sink: MatchedTermsSink) {
-        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.segment_terms.clear();
         self.matched_terms_sink = Some(sink);
     }
 
@@ -302,7 +352,7 @@ where
     /// searches depth first for one more match (stopping at the first; when
     /// none exists it may visit the rest of the matching subtree).
     pub fn set_max_expansions(&mut self, cap: usize) {
-        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.segment_terms.clear();
         self.max_expansions = Some(cap);
     }
 
@@ -313,7 +363,7 @@ where
     /// how the index is split into segments. Computed once, by the first
     /// scorer. With one segment this is the per-segment cap and costs nothing.
     pub fn set_cap_across_segments(&mut self, segments: &[SegmentReader]) {
-        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.segment_terms.clear();
         self.cap_segments = (segments.len() > 1).then(|| segments.to_vec());
     }
 
@@ -322,7 +372,7 @@ where
     /// they would not rank among the best `cap`; the worst kept slot makes
     /// room.
     pub fn set_pinned_terms(&mut self, terms: Vec<Vec<u8>>) {
-        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.segment_terms.clear();
         self.pinned_terms = terms;
     }
 
@@ -334,13 +384,13 @@ where
     /// postings are read to the scope's first ranges (a seek per range): for
     /// a narrow scope. Without a cap it does nothing.
     pub fn set_term_scope(&mut self, scope: TermScope) {
-        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.segment_terms.clear();
         self.term_scope = Some(scope);
     }
 
     /// The primary key the cap sorts by (e.g. a fuzzy match's edit distance).
     pub fn set_expansion_rank(&mut self, rank: ExpansionRank) {
-        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.segment_terms.clear();
         self.expansion_rank = Some(rank);
     }
 
@@ -349,7 +399,7 @@ where
     /// combining mark the tokenizer keeps. Under a cap, terms that differ only
     /// in them are one slot. See [`ZeroWidthChars`].
     pub fn set_zero_width_chars(&mut self, zero_width: ZeroWidthChars) {
-        self.segment_terms.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.segment_terms.clear();
         self.zero_width = zero_width;
     }
 
@@ -679,57 +729,24 @@ where
 
     /// Every term the automaton matches in `reader`'s dictionary
     /// (`inverted`), capped and reported to the sink as configured: walked
-    /// by the segment's first scorer, the same infos for its other scorers.
+    /// by the segment's first scorer, the same for its other scorers.
     fn matched_terms(
         &self,
         reader: &SegmentReader,
         inverted: &InvertedIndexReader,
-    ) -> io::Result<Vec<TermInfo>> {
-        let id = reader.segment_id();
-        let known = |terms: &[(SegmentId, Arc<SegmentTerms>)]| {
-            terms.iter().find(|(s, _)| *s == id).map(|(_, t)| t.clone())
-        };
-        let lock = || self.segment_terms.lock().unwrap_or_else(|e| e.into_inner());
-        let known_now = known(&lock());
-        let walked = match known_now {
-            Some(walked) => {
-                // the sink may have been drained since: report the keys
-                // again, inserting only the missing ones (no copy of the rest)
-                if let (Some(sink), Some(keys)) = (&self.matched_terms_sink, &walked.keys) {
-                    let mut set = sink.lock();
-                    for key in keys {
-                        if !set.contains(key) {
-                            set.insert(key.clone());
-                        }
-                    }
-                }
-                walked
+    ) -> io::Result<Arc<SegmentTerms>> {
+        let terms = self.segment_terms.get_or_open(reader.segment_id(), || {
+            self.walk_matched_terms(reader, inverted).map(Arc::new)
+        })?;
+        if let Some(sink) = &self.matched_terms_sink {
+            if let Some(keys) = &terms.keys {
+                sink.report(keys, &terms.reported);
             }
-            None => {
-                // Walked outside the lock (the walk may run rayon work, and a
-                // thread blocked on the lock could run a stolen job that asks
-                // it: see `global_terms`); scorers built at the same moment
-                // may each walk, with the same result, the first stored is
-                // kept.
-                let walked = Arc::new(self.walk_matched_terms(reader, inverted)?);
-                if let (Some(sink), Some(keys)) = (&self.matched_terms_sink, &walked.keys) {
-                    // one sorted batch, not one tree insert each
-                    let mut batch: BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
-                    sink.lock().append(&mut batch);
-                }
-                let mut terms = lock();
-                if known(&terms).is_none() {
-                    terms.push((id, walked.clone()));
-                }
-                walked
-            }
-        };
-        if walked.truncated {
-            if let Some(sink) = &self.matched_terms_sink {
+            if terms.truncated {
                 sink.mark_truncated();
             }
         }
-        Ok(walked.infos.clone())
+        Ok(terms)
     }
 
     /// [`matched_terms`](Self::matched_terms)'s walk of one segment.
@@ -782,7 +799,7 @@ where
                 keys.sort_unstable();
                 keys.dedup();
             }
-            return Ok(SegmentTerms { infos, keys, truncated });
+            return Ok(SegmentTerms::new(infos, keys, truncated));
         }
         // No cap: the plain stream (keys only when a sink wants them, in
         // dictionary order, i.e. sorted).
@@ -794,14 +811,14 @@ where
                 keys.push(term_stream.key().to_vec());
                 infos.push(term_stream.value().clone());
             }
-            return Ok(SegmentTerms { infos, keys: Some(keys), truncated: false });
+            return Ok(SegmentTerms::new(infos, Some(keys), false));
         }
         let mut term_stream = self.automaton_stream(term_dict)?;
         let mut infos = Vec::new();
         while term_stream.advance() {
             infos.push(term_stream.value().clone());
         }
-        Ok(SegmentTerms { infos, keys: None, truncated: false })
+        Ok(SegmentTerms::new(infos, None, false))
     }
 
     fn automaton_stream<'a>(
@@ -959,7 +976,16 @@ where
     /// (kept) matched terms are also copied into it.
     pub fn get_match_term_infos(&self, reader: &SegmentReader) -> crate::Result<Vec<TermInfo>> {
         let inverted_index = reader.inverted_index(self.field)?;
-        Ok(self.matched_terms(reader, &inverted_index)?)
+        let terms = self.matched_terms(reader, &inverted_index)?;
+        Ok(terms.infos.clone())
+    }
+
+    /// Reports the terms that match the automaton to the attached
+    /// [`MatchedTermsSink`]; false when there are none.
+    pub(crate) fn report_match_terms(&self, reader: &SegmentReader) -> crate::Result<bool> {
+        let inverted_index = reader.inverted_index(self.field)?;
+        let terms = self.matched_terms(reader, &inverted_index)?;
+        Ok(!terms.infos.is_empty())
     }
 
     /// The field this weight searches.
@@ -974,15 +1000,15 @@ where
     A::State: Clone,
 {
     fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
-        let inverted_index = reader.inverted_index(self.field)?;
-        self.matched_terms(reader, &inverted_index)?;
+        self.report_match_terms(reader)?;
         Ok(())
     }
 
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
         let inverted_index = reader.inverted_index(self.field)?;
-        let infos = self.matched_terms(reader, &inverted_index)?;
-        let docs = WindowedTermUnion::open(&inverted_index, &infos, reader.max_doc())?;
+        let terms = self.matched_terms(reader, &inverted_index)?;
+        let lists = terms.lists(&inverted_index, reader.max_doc())?;
+        let docs = DocUnion::scanning(lists);
         Ok(Box::new(ConstScorer::new(docs, boost)))
     }
 
@@ -1750,459 +1776,6 @@ mod tests {
             .map(|r| weight.get_match_term_infos(r).unwrap().len())
             .collect();
         assert_eq!(counts, vec![2, 1]);
-        Ok(())
-    }
-}
-
-/// From this many short lists on, [`read_short_lists`] reads them in parts on
-/// the current rayon pool. (The crate's tests split from 2 lists on.)
-const PARALLEL_SHORT_LISTS: usize = if cfg!(test) { 2 } else { 2048 };
-
-/// The docs of `infos` (lists shorter than one compression block: one block
-/// each, read whole), one list after the other in the order of `infos`, in
-/// parts to be read in order. Each part is read with one reused reader; many
-/// lists are read in parts on the current rayon pool (a broad expansion holds
-/// thousands).
-fn read_short_lists(
-    inverted: &InvertedIndexReader,
-    infos: &[&TermInfo],
-) -> io::Result<Vec<Vec<DocId>>> {
-    let read = |part: &[&TermInfo]| -> io::Result<Vec<DocId>> {
-        let mut docs = Vec::new();
-        let mut reader: Option<BlockSegmentPostings> = None;
-        for info in part {
-            match reader.as_mut() {
-                Some(reader) => inverted.reset_block_postings_from_terminfo(info, reader)?,
-                None => {
-                    reader = Some(
-                        inverted.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?,
-                    )
-                }
-            }
-            docs.extend_from_slice(reader.as_ref().expect("opened above").docs());
-        }
-        Ok(docs)
-    };
-    let threads = rayon::current_num_threads();
-    if threads > 1 && infos.len() >= PARALLEL_SHORT_LISTS {
-        use rayon::prelude::*;
-        infos
-            .par_chunks(infos.len().div_ceil(threads * 4))
-            .map(read)
-            .collect()
-    } else {
-        Ok(vec![read(infos)?])
-    }
-}
-
-/// The docs of [`read_short_lists`]' parts, one bit each over the segment's
-/// `max_doc` docs; empty when they hold no doc.
-fn short_list_bits(parts: &[Vec<DocId>], max_doc: DocId) -> Vec<u64> {
-    if parts.iter().all(Vec::is_empty) {
-        return Vec::new();
-    }
-    let mut bits = vec![0u64; (max_doc as usize).div_ceil(64)];
-    for &doc in parts.iter().flatten().filter(|&&doc| doc < max_doc) {
-        bits[(doc / 64) as usize] |= 1u64 << (doc % 64);
-    }
-    bits
-}
-
-/// Whether a posting list of `doc_freq` docs is shorter than one compression block (see
-/// [`WindowedTermUnion`]).
-pub(crate) fn is_short_list(doc_freq: u32) -> bool {
-    (doc_freq as usize) < COMPRESSION_BLOCK_SIZE
-}
-
-/// Docs in one window of an [`AutomatonWeight`] scorer's [`WindowedTermUnion`].
-const UNION_WINDOW: u32 = 1 << 16;
-
-/// The union of the matched terms' postings, filled into a bitset one window
-/// of `window` docs at a time as the scorer moves on: the first docs
-/// come after reading only the postings blocks of the first window, not every
-/// posting of every matched term (a broad expansion holds millions). Each
-/// posting list is read once, in order, as a whole-segment bitset would.
-///
-/// A list shorter than one compression block is one block, read whole when
-/// it is opened: such lists (most of a broad expansion's terms, e.g. the
-/// vocalized spellings of a word) go straight into one bitset over the
-/// segment ([`short_list_bits`]), and only the longer lists are kept
-/// open and read window by window (a kept open list holds its decode
-/// buffers: thousands of them cost more to allocate, walk and drop than
-/// their docs cost to read).
-pub(crate) struct WindowedTermUnion {
-    /// Each longer term's postings and the cursor in its loaded block
-    /// (exhausted lists are dropped).
-    postings: Vec<(BlockSegmentPostings, usize)>,
-    /// The docs of the lists shorter than one block, one bit each over the
-    /// whole segment (empty when there are none).
-    short: Vec<u64>,
-    /// The window's docs, one bit each, relative to `start`.
-    words: Vec<u64>,
-    start: DocId,
-    /// Docs in one window (a power of two, at least 64).
-    window: u32,
-    /// The word of `words` being read and its bits not yet returned.
-    word: usize,
-    bits: u64,
-    max_doc: DocId,
-    doc: DocId,
-    size_hint: u32,
-}
-
-impl WindowedTermUnion {
-    /// The union of the postings of `infos` (terms of `inverted`).
-    fn open(
-        inverted: &InvertedIndexReader,
-        infos: &[TermInfo],
-        max_doc: DocId,
-    ) -> io::Result<WindowedTermUnion> {
-        Ok(Self::open_with_short_docs(inverted, infos, max_doc, UNION_WINDOW)?.0)
-    }
-
-    /// [`open`](Self::open) with windows of `window` docs (a power of two, at
-    /// least 64); also returns the docs of the short lists
-    /// ([`is_short_list`]), one list after the other in the order of `infos`,
-    /// in parts to be read in order.
-    pub(crate) fn open_with_short_docs(
-        inverted: &InvertedIndexReader,
-        infos: &[TermInfo],
-        max_doc: DocId,
-        window: u32,
-    ) -> io::Result<(WindowedTermUnion, Vec<Vec<DocId>>)> {
-        debug_assert!(window.is_power_of_two() && window >= 64);
-        let size_hint = infos
-            .iter()
-            .fold(0u64, |n, info| n + u64::from(info.doc_freq))
-            .min(u64::from(max_doc)) as u32;
-        let (short_infos, long_infos): (Vec<&TermInfo>, Vec<&TermInfo>) =
-            infos.iter().partition(|info| is_short_list(info.doc_freq));
-        let mut postings = Vec::with_capacity(long_infos.len());
-        for info in long_infos {
-            let list = inverted.read_block_postings_from_terminfo(info, IndexRecordOption::Basic)?;
-            if !list.docs().is_empty() {
-                postings.push((list, 0));
-            }
-        }
-        let short_docs = read_short_lists(inverted, &short_infos)?;
-        let short = short_list_bits(&short_docs, max_doc);
-        let mut union = WindowedTermUnion {
-            postings,
-            short,
-            words: vec![0u64; (window / 64) as usize],
-            start: 0,
-            window,
-            word: 0,
-            bits: 0,
-            max_doc,
-            doc: 0,
-            size_hint,
-        };
-        union.doc = union.next_window(0);
-        Ok((union, short_docs))
-    }
-
-    /// The first doc of the short lists at or after `from`, when one is
-    /// before `until` (else TERMINATED; the words past `until` are not read).
-    fn next_short(&self, from: DocId, until: DocId) -> DocId {
-        let mut word = (from / 64) as usize;
-        let Some(&first) = self.short.get(word) else {
-            return TERMINATED;
-        };
-        let mut bits = first & (!0u64 << (from % 64));
-        loop {
-            if bits != 0 {
-                let doc = word as DocId * 64 + bits.trailing_zeros();
-                return if doc < until { doc } else { TERMINATED };
-            }
-            word += 1;
-            if word as u64 * 64 >= u64::from(until) {
-                return TERMINATED;
-            }
-            match self.short.get(word) {
-                Some(&next) => bits = next,
-                None => return TERMINATED,
-            }
-        }
-    }
-
-    /// The smallest doc any list still holds.
-    fn next_listed(&self) -> DocId {
-        self.postings
-            .iter()
-            .map(|(p, at)| p.docs()[*at])
-            .min()
-            .unwrap_or(TERMINATED)
-    }
-
-    /// Fills the window holding `from` (or the first non-empty one after it)
-    /// and returns its first doc at or after `from`, or TERMINATED.
-    fn next_window(&mut self, from: DocId) -> DocId {
-        let mut from = from;
-        loop {
-            let listed = self.next_listed().max(from);
-            let first = listed.min(self.next_short(from, listed));
-            if first >= self.max_doc || first == TERMINATED {
-                self.postings.clear();
-                self.short = Vec::new();
-                return TERMINATED;
-            }
-            self.start = first & !(self.window - 1);
-            self.fill();
-            self.word = ((first - self.start) / 64) as usize;
-            self.bits = self.words[self.word] & (!0u64 << ((first - self.start) % 64));
-            let doc = self.next_in_window();
-            if doc != TERMINATED {
-                return doc;
-            }
-            from = self.start + self.window;
-        }
-    }
-
-    /// Reads every list up to the window's end into `words`.
-    fn fill(&mut self) {
-        // the short lists' bits of the window, then the longer lists' docs
-        let from = (self.start / 64) as usize;
-        let short = self.short.get(from..).unwrap_or_default();
-        let copied = short.len().min(self.words.len());
-        self.words[..copied].copy_from_slice(&short[..copied]);
-        self.words[copied..].iter_mut().for_each(|w| *w = 0);
-        let end = self.start.saturating_add(self.window);
-        let start = self.start;
-        let words = &mut self.words;
-        self.postings.retain_mut(|(p, at)| loop {
-            let docs = p.docs();
-            if docs.is_empty() {
-                return false;
-            }
-            let mut i = *at;
-            while i < docs.len() && docs[i] < end {
-                if docs[i] >= start {
-                    let d = docs[i] - start;
-                    words[(d / 64) as usize] |= 1u64 << (d % 64);
-                }
-                i += 1;
-            }
-            if i < docs.len() {
-                *at = i;
-                return true;
-            }
-            p.advance();
-            *at = 0;
-        });
-    }
-
-    /// The next set bit of the window from (`word`, `bits`) on.
-    fn next_in_window(&mut self) -> DocId {
-        loop {
-            if self.bits != 0 {
-                let bit = self.bits.trailing_zeros();
-                self.bits &= self.bits - 1;
-                let doc = self.start + self.word as u32 * 64 + bit;
-                return if doc < self.max_doc { doc } else { TERMINATED };
-            }
-            self.word += 1;
-            if self.word >= self.words.len() {
-                return TERMINATED;
-            }
-            self.bits = self.words[self.word];
-        }
-    }
-
-    /// Skips every list to its first doc at or after `target` (a window
-    /// past the loaded one: nothing in between is read).
-    fn skip_lists(&mut self, target: DocId) {
-        self.postings.retain_mut(|(p, at)| {
-            if p.docs()[*at] >= target {
-                return true;
-            }
-            let mut i = p.seek(target);
-            loop {
-                let docs = p.docs();
-                if docs.is_empty() {
-                    return false;
-                }
-                if i < docs.len() {
-                    *at = i;
-                    return true;
-                }
-                p.advance();
-                i = 0;
-            }
-        });
-    }
-}
-
-impl DocSet for WindowedTermUnion {
-    fn advance(&mut self) -> DocId {
-        if self.doc == TERMINATED {
-            return TERMINATED;
-        }
-        let doc = self.next_in_window();
-        self.doc = if doc != TERMINATED {
-            doc
-        } else {
-            let next = self.start.saturating_add(self.window);
-            if next >= self.max_doc {
-                self.postings.clear();
-                TERMINATED
-            } else {
-                self.next_window(next)
-            }
-        };
-        self.doc
-    }
-
-    fn seek(&mut self, target: DocId) -> DocId {
-        if self.doc == TERMINATED || self.doc >= target {
-            return self.doc;
-        }
-        if target >= self.max_doc {
-            self.postings.clear();
-            self.doc = TERMINATED;
-            return TERMINATED;
-        }
-        if target < self.start.saturating_add(self.window) {
-            let at = target - self.start;
-            self.word = (at / 64) as usize;
-            self.bits = self.words[self.word] & (!0u64 << (at % 64));
-            let doc = self.next_in_window();
-            if doc != TERMINATED {
-                self.doc = doc;
-                return doc;
-            }
-            return self.advance_past_window();
-        }
-        self.skip_lists(target);
-        self.doc = self.next_window(target);
-        self.doc
-    }
-
-    fn doc(&self) -> DocId {
-        self.doc
-    }
-
-    fn size_hint(&self) -> u32 {
-        self.size_hint
-    }
-}
-
-impl WindowedTermUnion {
-    fn advance_past_window(&mut self) -> DocId {
-        let next = self.start.saturating_add(self.window);
-        self.doc = if next >= self.max_doc {
-            self.postings.clear();
-            TERMINATED
-        } else {
-            self.next_window(next)
-        };
-        self.doc
-    }
-}
-
-#[cfg(test)]
-mod windowed_union_tests {
-    use super::*;
-    use crate::schema::{Schema, STRING};
-    use crate::{doc, Index, IndexWriter, Term};
-
-    /// The windowed union returns exactly the docs a whole-segment bitset
-    /// holds, with advance and with seeks across and inside windows; lists
-    /// of every kind: long (several blocks), short (under one block, read
-    /// into the segment bitset) spread over windows, one block exactly, a
-    /// single doc at the end.
-    #[test]
-    fn same_docs_as_a_bitset() -> crate::Result<()> {
-        let mut schema = Schema::builder();
-        let f = schema.add_text_field("t", STRING);
-        let index = Index::create_in_ram(schema.build());
-        let n: u32 = 3 * UNION_WINDOW + 777;
-        let term = |i: u32| -> &'static str {
-            if (2 * UNION_WINDOW..2 * UNION_WINDOW + 2 * 128).contains(&i) && i % 2 == 1 {
-                "e"
-            } else if i % 7 == 0 {
-                "a"
-            } else if i % 13 == 0 || (i > UNION_WINDOW && i < UNION_WINDOW + 50) {
-                "b"
-            } else if i == n - 1 {
-                "c"
-            } else if i % 2003 == 5 {
-                "d"
-            } else {
-                "z"
-            }
-        };
-        {
-            let mut w: IndexWriter = index.writer_for_tests()?;
-            for i in 0..n {
-                w.add_document(doc!(f => term(i)))?;
-            }
-            w.commit()?;
-        }
-        let reader = index.reader()?;
-        let searcher = reader.searcher();
-        let seg = searcher.segment_reader(0);
-        let inv = seg.inverted_index(f)?;
-        let infos: Vec<TermInfo> = ["a", "b", "c", "d", "e"]
-            .iter()
-            .map(|t| {
-                inv.get_term_info(&Term::from_field_text(f, t))
-                    .unwrap()
-                    .unwrap()
-            })
-            .collect();
-        let short = |t: usize| (infos[t].doc_freq as usize) < COMPRESSION_BLOCK_SIZE;
-        assert!(!short(0) && !short(1) && short(2) && short(3) && !short(4));
-        assert_eq!(infos[4].doc_freq as usize, COMPRESSION_BLOCK_SIZE);
-        let open = || WindowedTermUnion::open(&inv, &infos, seg.max_doc()).unwrap();
-        let want: Vec<DocId> = (0..n).filter(|&i| term(i) != "z").collect();
-        let mut u = open();
-        let mut got = Vec::new();
-        while u.doc() != TERMINATED {
-            got.push(u.doc());
-            u.advance();
-        }
-        assert_eq!(got, want);
-        for &target in &[
-            0,
-            5,
-            6,
-            100,
-            2008,
-            UNION_WINDOW - 1,
-            UNION_WINDOW + 3,
-            2 * UNION_WINDOW + 1,
-            2 * UNION_WINDOW + 300,
-            n - 2,
-            n - 1,
-            n,
-        ] {
-            let mut u = open();
-            u.seek(target / 2);
-            let first = want
-                .iter()
-                .copied()
-                .find(|&d| d >= target)
-                .unwrap_or(TERMINATED);
-            assert_eq!(u.seek(target), first, "seek {target}");
-            let rest: Vec<DocId> = std::iter::from_fn(|| {
-                let d = u.advance();
-                (d != TERMINATED).then_some(d)
-            })
-            .collect();
-            let want_rest: Vec<DocId> = want.iter().copied().filter(|&d| d > first).collect();
-            assert_eq!(rest, want_rest, "after seek {target}");
-        }
-        // only short lists (no list kept open)
-        let only_short = [infos[2].clone(), infos[3].clone()];
-        let mut u = WindowedTermUnion::open(&inv, &only_short, seg.max_doc())?;
-        let mut got = Vec::new();
-        while u.doc() != TERMINATED {
-            got.push(u.doc());
-            u.advance();
-        }
-        let want: Vec<DocId> = (0..n).filter(|&i| matches!(term(i), "c" | "d")).collect();
-        assert_eq!(got, want);
         Ok(())
     }
 }

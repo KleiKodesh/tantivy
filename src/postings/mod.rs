@@ -23,13 +23,18 @@ pub(crate) use merger::{next_mapped_doc, PostingsMerger};
 pub(crate) use stacker::compute_table_memory_size;
 
 pub use self::block_segment_postings::BlockSegmentPostings;
+pub(crate) use self::block_segment_postings::{
+    decode_block, split_into_skips_and_postings, written_option,
+};
 pub(crate) use self::indexing_context::IndexingContext;
 pub(crate) use self::per_field_postings_writer::PerFieldPostingsWriter;
 pub use self::postings::Postings;
 pub(crate) use self::postings_writer::{serialize_postings, IndexingPosition, PostingsWriter};
 pub use self::segment_postings::SegmentPostings;
 pub use self::serializer::{FieldSerializer, InvertedIndexSerializer};
-pub(crate) use self::skip::{BlockInfo, SkipReader};
+pub(crate) use self::skip::{
+    read_skip_entry, read_skip_entry_last_doc, skip_entry_len, BlockInfo, SkipReader,
+};
 pub use self::term_info::TermInfo;
 
 #[expect(clippy::enum_variant_names)]

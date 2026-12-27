@@ -63,30 +63,29 @@ pub struct InvertedIndexReader {
     total_num_tokens: u64,
 }
 
-/// A term's posting list with positions, its bytes read and not decoded.
-#[derive(Clone)]
+/// A term's posting list, its bytes read and not decoded.
 pub(crate) struct UndecodedPostings {
-    doc_freq: u32,
-    record_option: IndexRecordOption,
-    postings: OwnedBytes,
-    positions: OwnedBytes,
+    pub(crate) doc_freq: u32,
+    /// What the field is indexed with.
+    pub(crate) record_option: IndexRecordOption,
+    /// What was asked (at most `record_option`).
+    option: IndexRecordOption,
+    pub(crate) postings: OwnedBytes,
+    /// Empty unless positions were asked.
+    pub(crate) positions: OwnedBytes,
 }
 
 impl UndecodedPostings {
-    pub(crate) fn doc_freq(&self) -> u32 {
-        self.doc_freq
-    }
-
     /// The list, on its first doc. An error is damaged bytes: nothing is read.
     pub(crate) fn decode(&self) -> io::Result<SegmentPostings> {
         let block_postings = BlockSegmentPostings::from_bytes(
             self.doc_freq,
             self.postings.clone(),
             self.record_option,
-            self.record_option,
+            self.option,
         )?;
         let position_reader = self
-            .record_option
+            .option
             .has_positions()
             .then(|| PositionReader::open(self.positions.clone()))
             .transpose()?;
@@ -308,10 +307,16 @@ impl InvertedIndexReader {
         ))
     }
 
-    /// Reads the bytes of a term's postings and positions, to decode later (on a memory-mapped
-    /// index no page is touched). What can fail to read fails here.
-    pub(crate) fn read_undecoded(&self, term_info: &TermInfo) -> io::Result<UndecodedPostings> {
-        let positions = if self.record_option.has_positions() {
+    /// Reads the bytes of a term's postings (and positions, when `option` asks for them), to
+    /// decode later (on a memory-mapped index no page is touched). What can fail to read fails
+    /// here.
+    pub(crate) fn read_undecoded(
+        &self,
+        term_info: &TermInfo,
+        option: IndexRecordOption,
+    ) -> io::Result<UndecodedPostings> {
+        let option = option.downgrade(self.record_option);
+        let positions = if option.has_positions() {
             self.positions_file_slice
                 .read_bytes_slice(term_info.positions_range.clone())?
         } else {
@@ -320,6 +325,7 @@ impl InvertedIndexReader {
         Ok(UndecodedPostings {
             doc_freq: term_info.doc_freq,
             record_option: self.record_option,
+            option,
             postings: self
                 .postings_file_slice
                 .read_bytes_slice(term_info.postings_range.clone())?,

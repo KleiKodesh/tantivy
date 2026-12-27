@@ -25,6 +25,7 @@ mod range_query;
 mod regex_query;
 mod reqopt_scorer;
 mod scorer;
+mod segment_memo;
 mod set_query;
 mod span_query;
 mod size_hint;
@@ -70,7 +71,9 @@ pub use self::score_combiner::{DisjunctionMaxCombiner, ScoreCombiner, SumCombine
 pub use self::scorer::Scorer;
 pub use self::set_query::TermSetQuery;
 pub use self::term_query::TermQuery;
-pub use self::union::{BufferedUnionScorer, DocUnion, SimpleUnion};
+pub(crate) use self::segment_memo::SegmentMemo;
+pub use self::segment_memo::SharedTermLists;
+pub use self::union::{BufferedUnionScorer, DocUnion, TermLists};
 #[cfg(test)]
 pub use self::vec_docset::VecDocSet;
 pub use self::weight::Weight;
