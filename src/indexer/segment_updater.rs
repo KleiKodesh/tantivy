@@ -20,7 +20,7 @@ use crate::indexer::delete_queue::DeleteCursor;
 use crate::indexer::index_writer::advance_deletes;
 use crate::indexer::merge_operation::MergeOperationInventory;
 use crate::indexer::merger::IndexMerger;
-use crate::indexer::reorder::ControlledMerge;
+use crate::indexer::reorder::{ControlledMerge, ReorderControl};
 use crate::indexer::segment_manager::SegmentsStatus;
 use crate::indexer::stamper::Stamper;
 use crate::indexer::{
@@ -61,6 +61,30 @@ pub(crate) fn save_metas(metas: &IndexMeta, directory: &dyn Directory) -> crate:
 // the merge_operation is alive during the process
 #[derive(Clone)]
 pub(crate) struct SegmentUpdater(Arc<InnerSegmentUpdater>);
+
+/// The merges of one [`IndexWriter`](crate::IndexWriter), seen from outside it.
+///
+/// Dropping a writer (or rolling it back) cancels its merges and returns at once: each stops at its next check on its
+/// own thread, with its files open until then (Windows cannot delete or rename a file still open).
+pub struct WriterMerges {
+    running: MergeOperationInventory,
+    closed: Arc<AtomicBool>,
+}
+
+impl WriterMerges {
+    /// True when the writer is dropped and none of its merges runs any more.
+    pub fn is_over(&self) -> bool {
+        self.closed.load(Ordering::Acquire) && self.running.list().is_empty()
+    }
+
+    /// Waits until the cancelled merges of a dropped writer have stopped; call it once the drop has
+    /// returned. Returns at once while the writer is open.
+    pub fn wait_if_closed(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            self.running.wait_until_empty();
+        }
+    }
+}
 
 impl Deref for SegmentUpdater {
     type Target = InnerSegmentUpdater;
@@ -298,7 +322,8 @@ pub(crate) struct InnerSegmentUpdater {
     index: Index,
     segment_manager: SegmentManager,
     merge_policy: RwLock<Arc<dyn MergePolicy>>,
-    killed: AtomicBool,
+    /// Set by `kill`; also the cancel flag of the merges, whose result a killed updater refuses.
+    killed: Arc<AtomicBool>,
     stamper: Stamper,
     merge_operations: MergeOperationInventory,
     // The merges started by the merge policy that failed: nobody waits for their future, so
@@ -352,7 +377,7 @@ impl SegmentUpdater {
             index,
             segment_manager,
             merge_policy: RwLock::new(Arc::new(DefaultMergePolicy::default())),
-            killed: AtomicBool::new(false),
+            killed: Arc::new(AtomicBool::new(false)),
             stamper,
             merge_operations: Default::default(),
             failed_policy_merges: Default::default(),
@@ -556,6 +581,16 @@ impl SegmentUpdater {
             "Segment_ids cannot be empty."
         );
 
+        // a merge with a control of its caller's fails on purpose when cancelled (tests cover it)
+        let cancellable = controlled.is_some();
+        // every merge stops at its next check once this updater is killed: its result would be
+        // refused, so running it to the end only holds its files and writes them for nothing
+        let (plan, control) = match controlled {
+            Some(controlled) => (controlled.plan, controlled.control),
+            None => (None, ReorderControl::new()),
+        };
+        let control = control.until_closed(self.killed.clone());
+        let controlled = ControlledMerge { plan, control };
         let segment_updater = self.clone();
         let segment_entries: Vec<SegmentEntry> = match self
             .segment_manager
@@ -574,8 +609,6 @@ impl SegmentUpdater {
 
         let (scheduled_result, merging_future_send) =
             FutureResult::create("Merge operation failed.");
-        // a merge with a control fails on purpose when cancelled (tests cover it)
-        let cancellable = controlled.is_some();
 
         self.merge_thread_pool.spawn(move || {
             let _background = background.then(super::BackgroundPriority::enter);
@@ -595,7 +628,7 @@ impl SegmentUpdater {
                     &segment_updater.index,
                     segment_entries,
                     merge_operation.target_opstamp(),
-                    controlled,
+                    Some(controlled),
                 )
             }));
             let merge_res = match merge_panic_res {
@@ -634,7 +667,7 @@ impl SegmentUpdater {
                         merge_error
                     );
                     record_failure(&merge_error);
-                    if cfg!(test) && !cancellable {
+                    if cfg!(test) && !cancellable && segment_updater.is_alive() {
                         panic!("{merge_error:?}");
                     }
                     let _send_result = merging_future_send.send(Err(merge_error));
@@ -686,6 +719,13 @@ impl SegmentUpdater {
             // If a merge cannot be started this is not a fatal error.
             // We do log a warning in `start_merge_with`.
             drop(self.start_merge_with(merge_operation, true, None, true));
+        }
+    }
+
+    pub(crate) fn merges(&self) -> WriterMerges {
+        WriterMerges {
+            running: self.merge_operations.clone(),
+            closed: self.killed.clone(),
         }
     }
 
@@ -819,6 +859,53 @@ mod tests {
     use crate::query::QueryParser;
     use crate::schema::*;
     use crate::{Directory, DocAddress, Index, IndexSettings, IndexWriter, Segment};
+
+    /// A merge the merge policy started stops when its writer goes, and the index keeps the
+    /// segments it was merging.
+    #[test]
+    fn test_policy_merge_stops_when_killed() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let text = schema_builder.add_text_field("text", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for word in ["a", "b", "c"] {
+            writer.add_document(doc!(text=>word))?;
+            writer.commit()?;
+        }
+        let ids = index.searchable_segment_ids()?;
+        let mut updater = writer.segment_updater().clone();
+        let merges = writer.merges();
+        merges.wait_if_closed();
+        assert!(!merges.is_over(), "the writer is open");
+        updater.kill();
+        let error = updater
+            .start_merge_with(updater.make_merge_operation(&ids), true, None, true)
+            .wait()
+            .unwrap_err();
+        assert!(error.to_string().contains("merge cancelled"), "{error}");
+        drop((writer, updater));
+        merges.wait_if_closed();
+        assert!(merges.is_over());
+        assert_eq!(index.searchable_segment_ids()?.len(), 3);
+        // the next writer merges them
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        writer.merge(&ids).wait()?;
+        writer.garbage_collect_files().wait()?;
+        writer.wait_merging_threads()?;
+        let merged = index.searchable_segment_ids()?;
+        assert_eq!(merged.len(), 1);
+        assert_eq!(index.reader()?.searcher().num_docs(), 3);
+        // nothing is left of the segments, nor of the one the cancelled merge began
+        for path in index.directory().list_managed_files() {
+            let name = path.to_string_lossy();
+            assert!(
+                name == "meta.json" || name.starts_with(&merged[0].uuid_string()),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_segment_sort_large_max_doc() {

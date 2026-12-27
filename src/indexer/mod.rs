@@ -45,7 +45,7 @@ pub use self::reorder::{
     FastFieldValueFn, ReorderControl, ReorderPlan, ReorderPlanFn, ReorderStage,
 };
 pub use self::segment_entry::SegmentEntry;
-pub use self::segment_updater::{merge_filtered_segments, merge_indices};
+pub use self::segment_updater::{merge_filtered_segments, merge_indices, WriterMerges};
 pub use self::segment_writer::SegmentWriter;
 pub use self::single_segment_index_writer::SingleSegmentIndexWriter;
 pub use self::thread_priority::{BackgroundPriority, NormalPrioritySection};

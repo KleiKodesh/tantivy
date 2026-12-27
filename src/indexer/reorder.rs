@@ -56,6 +56,8 @@ type ProgressFn = dyn Fn(ReorderStage, u64, u64) + Send + Sync;
 #[derive(Clone, Default)]
 pub struct ReorderControl {
     cancelled: Arc<AtomicBool>,
+    /// The writer's own flag: set once it is dropped or rolled back.
+    writer_closed: Option<Arc<AtomicBool>>,
     progress: Option<Arc<ProgressFn>>,
 }
 
@@ -68,6 +70,12 @@ impl ReorderControl {
     /// Uses the given flag for cancellation (e.g. one the application already shares).
     pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> ReorderControl {
         self.cancelled = flag;
+        self
+    }
+
+    /// Also stops the merge once its writer is gone (its result would be refused).
+    pub(crate) fn until_closed(mut self, writer_closed: Arc<AtomicBool>) -> ReorderControl {
+        self.writer_closed = Some(writer_closed);
         self
     }
 
@@ -93,7 +101,8 @@ impl ReorderControl {
     }
 
     pub(crate) fn check(&self) -> crate::Result<()> {
-        if self.is_cancelled() {
+        let writer_closed = self.writer_closed.as_ref();
+        if self.is_cancelled() || writer_closed.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(crate::TantivyError::InvalidArgument(
                 "merge cancelled".to_string(),
             ));

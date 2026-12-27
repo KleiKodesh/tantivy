@@ -4,7 +4,7 @@ use std::ops::Deref;
 use crate::index::SegmentId;
 use crate::{Inventory, Opstamp, TrackedObject};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct MergeOperationInventory(Inventory<InnerMergeOperation>);
 
 impl Deref for MergeOperationInventory {

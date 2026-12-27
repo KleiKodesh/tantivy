@@ -8,7 +8,7 @@ use common::BitSet;
 use smallvec::smallvec;
 
 use super::operation::{AddOperation, UserOperation};
-use super::segment_updater::SegmentUpdater;
+use super::segment_updater::{SegmentUpdater, WriterMerges};
 use super::{AddBatch, AddBatchReceiver, AddBatchSender, PreparedCommit};
 use crate::directory::{DirectoryLock, GarbageCollectionResult, TerminatingWrite};
 use crate::error::TantivyError;
@@ -803,6 +803,12 @@ impl<D: Document> IndexWriter<D> {
     /// example).
     pub fn commit(&mut self) -> crate::Result<Opstamp> {
         self.prepare_commit()?.commit()
+    }
+
+    /// A view of this writer's merges that outlives it, to wait for their end once the writer is
+    /// dropped (see [`WriterMerges`]).
+    pub fn merges(&self) -> WriterMerges {
+        self.segment_updater.merges()
     }
 
     pub(crate) fn segment_updater(&self) -> &SegmentUpdater {
