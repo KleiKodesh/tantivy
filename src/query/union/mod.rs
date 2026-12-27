@@ -1,12 +1,14 @@
 mod buffered_union;
 mod doc_union;
-mod positioned_union;
+#[cfg(any(test, feature = "jitexpr"))]
 mod simple_union;
+mod term_lists;
 
 pub use buffered_union::BufferedUnionScorer;
 pub use doc_union::DocUnion;
-pub(crate) use positioned_union::PositionedTermUnion;
+#[cfg(any(test, feature = "jitexpr"))]
 pub use simple_union::SimpleUnion;
+pub use term_lists::TermLists;
 
 #[cfg(test)]
 mod tests {

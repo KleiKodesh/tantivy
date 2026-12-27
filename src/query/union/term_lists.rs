@@ -1,0 +1,1004 @@
+//! The posting lists of several terms in one segment, opened once for every cursor that reads
+//! their union.
+
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use common::{BinarySerializable, VInt};
+use rayon::prelude::*;
+
+use super::doc_union::MAX_WINDOW;
+use crate::directory::OwnedBytes;
+use crate::docset::{DocSet, TERMINATED};
+use crate::index::{InvertedIndexReader, SegmentReader, UndecodedPostings};
+use crate::postings::compression::{
+    compressed_block_size, BlockDecoder, VIntDecoder, COMPRESSION_BLOCK_SIZE,
+};
+use crate::postings::{
+    decode_block, read_skip_entry, read_skip_entry_last_doc, skip_entry_len,
+    split_into_skips_and_postings, written_option, BlockInfo, Postings, TermInfo,
+};
+use crate::schema::{Field, IndexRecordOption, Term};
+use crate::DocId;
+
+/// From this many blocks on (or lists that are only opened), lists are read in parts on the current
+/// rayon pool. (The crate's tests split from 2 on.)
+const PARALLEL_READS: usize = if cfg!(test) { 2 } else { 2048 };
+
+/// From this many postings on, they are put in doc order on the current rayon pool.
+const PARALLEL_SORT: usize = if cfg!(test) { 2 } else { 1 << 15 };
+
+/// Lists in fewer docs are decoded when they are opened (32 blocks; a big segment: more, see
+/// [`decoded_below`]).
+const DECODED_BELOW: u32 = if cfg!(test) { 512 } else { 32 * 128 };
+
+/// Lists in fewer docs than this are decoded when they are opened: a cursor would decode a sparser
+/// list's block again for every window ([`MAX_WINDOW`]) it reaches over.
+fn decoded_below(max_doc: DocId) -> u32 {
+    let one_block_a_window = COMPRESSION_BLOCK_SIZE as u32 * (max_doc / MAX_WINDOW);
+    DECODED_BELOW.max(one_block_a_window)
+}
+
+/// The posting lists of several terms in one segment, read when they are opened and shared by
+/// every [`DocUnion`](super::DocUnion) over them, on any thread.
+///
+/// A search reads one segment on several threads, each with its own cursors. What does not depend
+/// on the cursor is here, once:
+///
+/// - The docs of the lists of few blocks (most terms of a broad expansion) are decoded when they
+///   are opened, each block once, into one set of docs.
+/// - Which of the lists shorter than one block holds a doc is decoded with them, its positions when
+///   they are first asked.
+/// - Of a longer list its bytes are here (nothing is copied on a memory-mapped index). A cursor
+///   holds only its place in the list ([`BlockPlace`]): decode buffers belong to the union, not to
+///   the list.
+///
+/// Whatever can fail to read fails when the lists are opened.
+pub struct TermLists {
+    pub(super) max_doc: DocId,
+    /// The summed doc counts of the terms.
+    pub(super) docs: u64,
+    /// The option the lists were asked with.
+    pub(super) option: IndexRecordOption,
+    /// The doc count of the most frequent term.
+    largest: u32,
+    /// The lists of one block or more a cursor reads itself, the sparsest first.
+    pub(super) long: Box<[LongList]>,
+    /// The docs of the first so many of `long` are in `decoded`: cursors read them only for the
+    /// terms of a doc.
+    pub(super) long_decoded: usize,
+    /// The docs of every list not in `long[long_decoded..]`.
+    pub(super) decoded: DecodedDocs,
+    /// The lists shorter than one block by term. None when docs alone were asked.
+    pub(super) short_terms: Option<ShortTerms>,
+}
+
+impl TermLists {
+    /// The lists of the terms of `infos` (terms of `inverted`, a segment of `max_doc` docs).
+    pub fn open(
+        inverted: &InvertedIndexReader,
+        infos: &[TermInfo],
+        option: IndexRecordOption,
+        max_doc: DocId,
+    ) -> io::Result<TermLists> {
+        let decoded_below = decoded_below(max_doc);
+        let (mut decoded, mut long): (Vec<&TermInfo>, Vec<&TermInfo>) =
+            infos.iter().partition(|info| info.doc_freq < decoded_below);
+        long.sort_by_key(|info| info.doc_freq);
+        let mut long_decoded = 0;
+        let mut short_docs = Vec::new();
+        let mut short_terms = None;
+        if option != IndexRecordOption::Basic {
+            let (short, mut middling): (Vec<&TermInfo>, Vec<&TermInfo>) = decoded
+                .into_iter()
+                .partition(|info| (info.doc_freq as usize) < COMPRESSION_BLOCK_SIZE);
+            short_docs =
+                in_parts(&short, blocks(&short), |part| read_docs(inverted, part))?.concat();
+            short_terms = Some(ShortTerms::open(inverted, &short, &short_docs, option)?);
+            middling.sort_by_key(|info| info.doc_freq);
+            long_decoded = middling.len();
+            decoded = middling.clone();
+            middling.append(&mut long);
+            long = middling;
+        }
+        let decoded = DecodedDocs::read(inverted, short_docs, &decoded, max_doc)?;
+        let long = in_parts(&long, long.len(), |part| {
+            part.iter()
+                .map(|info| -> io::Result<LongList> {
+                    let mut list = LongList::open(inverted.read_undecoded(info, option)?)?;
+                    if info.doc_freq >= decoded_below {
+                        list.read_first_doc();
+                    }
+                    Ok(list)
+                })
+                .collect()
+        })?;
+        Ok(TermLists {
+            max_doc,
+            docs: infos.iter().map(|info| u64::from(info.doc_freq)).sum(),
+            option,
+            largest: infos.iter().map(|info| info.doc_freq).max().unwrap_or(0),
+            long: long.into_iter().flatten().collect(),
+            long_decoded,
+            decoded,
+            short_terms,
+        })
+    }
+
+    /// The lists of `terms` in `segment`. None when no term is in it.
+    pub fn of_terms<S: AsRef<str>>(
+        segment: &SegmentReader,
+        field: Field,
+        terms: &[S],
+        option: IndexRecordOption,
+    ) -> crate::Result<Option<TermLists>> {
+        let inverted = segment.inverted_index(field)?;
+        let mut infos = Vec::with_capacity(terms.len());
+        for term in terms {
+            infos.extend(inverted.get_term_info(&Term::from_field_text(field, term.as_ref()))?);
+        }
+        if infos.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self::open(
+            &inverted,
+            &infos,
+            option,
+            segment.max_doc(),
+        )?))
+    }
+
+    /// The doc count of the most frequent of the terms.
+    pub fn largest_doc_freq(&self) -> u32 {
+        self.largest
+    }
+}
+
+/// The summed doc counts of `lists`.
+pub(super) fn summed_docs(lists: &[LongList]) -> u64 {
+    lists.iter().map(|list| u64::from(list.doc_freq)).sum()
+}
+
+/// The first index from `from` on whose item is not `behind` (the items that are come first):
+/// a few steps when it is near.
+pub(super) fn gallop<T>(items: &[T], from: usize, behind: impl Fn(&T) -> bool) -> usize {
+    let mut low = from;
+    let mut step = 1;
+    while low + step <= items.len() && behind(&items[low + step - 1]) {
+        low += step;
+        step *= 2;
+    }
+    let high = (low + step).min(items.len());
+    low + items[low..high].partition_point(behind)
+}
+
+/// The blocks of `infos`.
+fn blocks(infos: &[&TermInfo]) -> usize {
+    infos
+        .iter()
+        .map(|info| info.doc_freq as usize / COMPRESSION_BLOCK_SIZE + 1)
+        .sum()
+}
+
+/// Whether `reads` reads are split on the current rayon pool. A thread of no pool reads them
+/// itself (asking rayon for its threads there would start the global pool).
+fn split(reads: usize) -> bool {
+    reads >= PARALLEL_READS && on_a_pool()
+}
+
+fn on_a_pool() -> bool {
+    rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1
+}
+
+/// `read` over `infos` (`reads` reads in all), many in parts ([`split`]). The parts come in order.
+fn in_parts<T: Send>(
+    infos: &[&TermInfo],
+    reads: usize,
+    read: impl Fn(&[&TermInfo]) -> io::Result<Vec<T>> + Sync + Send,
+) -> io::Result<Vec<Vec<T>>> {
+    if split(reads) && infos.len() > 1 {
+        infos
+            .par_chunks(infos.len().div_ceil(rayon::current_num_threads() * 4))
+            .map(read)
+            .collect()
+    } else {
+        Ok(vec![read(infos)?])
+    }
+}
+
+/// Calls `each` with the docs of every block of `infos`, one list after the other, read with one
+/// reused reader.
+fn read_blocks_of(
+    inverted: &InvertedIndexReader,
+    infos: &[&TermInfo],
+    mut each: impl FnMut(&[DocId]),
+) -> io::Result<()> {
+    let Some((first, others)) = infos.split_first() else {
+        return Ok(());
+    };
+    let mut reader = inverted.read_block_postings_from_terminfo(first, IndexRecordOption::Basic)?;
+    let mut others = others.iter();
+    loop {
+        while !reader.docs().is_empty() {
+            each(reader.docs());
+            reader.advance();
+        }
+        let Some(info) = others.next() else {
+            return Ok(());
+        };
+        inverted.reset_block_postings_from_terminfo(info, &mut reader)?;
+    }
+}
+
+/// The docs of `infos`, one list after the other.
+fn read_docs(inverted: &InvertedIndexReader, infos: &[&TermInfo]) -> io::Result<Vec<DocId>> {
+    let mut docs = Vec::new();
+    read_blocks_of(inverted, infos, |block| docs.extend_from_slice(block))?;
+    Ok(docs)
+}
+
+/// The docs in a [`Chunk`] of [`DecodedDocs`].
+const CHUNK_DOCS: u32 = 1 << 16;
+/// The words of a chunk held as bits.
+const CHUNK_WORDS: usize = CHUNK_DOCS as usize / 64;
+/// A chunk of more docs is held as bits: 8 KB, no more than its docs would take.
+const FEW_DOCS: usize = 4096;
+
+/// The docs of several lists, each once. The segment's docs are cut in chunks, each held in the
+/// smaller of two forms: a search holds these docs once per word, so they take 2 bytes a doc, and at
+/// most one bit per doc of the segment.
+pub(super) struct DecodedDocs {
+    chunks: Box<[Chunk]>,
+    /// The docs of the chunks that hold few, in order, as they stand in their chunk.
+    few: Box<[u16]>,
+    /// The docs of the others, one bit each.
+    bits: Box<[u64]>,
+}
+
+/// Where a chunk's docs are.
+struct Chunk {
+    docs: u32,
+    /// Its first doc in `few`, or its first word in `bits`.
+    start: u32,
+}
+
+impl Chunk {
+    fn is_few(&self) -> bool {
+        self.docs as usize <= FEW_DOCS
+    }
+}
+
+impl DecodedDocs {
+    /// `known` docs and those of the lists of `infos`.
+    fn read(
+        inverted: &InvertedIndexReader,
+        mut known: Vec<DocId>,
+        infos: &[&TermInfo],
+        max_doc: DocId,
+    ) -> io::Result<DecodedDocs> {
+        let listed: u64 = infos.iter().map(|info| u64::from(info.doc_freq)).sum();
+        let reads = blocks(infos);
+        if known.len() as u64 + listed <= u64::from(max_doc) / 128 {
+            for docs in in_parts(infos, reads, |part| read_docs(inverted, part))? {
+                known.extend(docs);
+            }
+            known.sort_unstable();
+            known.dedup();
+            return Ok(DecodedDocs::of_sorted(&known, max_doc));
+        }
+        // Many docs need no sorting in a bit per doc of the segment, held until they are cut in
+        // chunks.
+        let words: Vec<AtomicU64> = std::iter::repeat_with(|| AtomicU64::new(0))
+            .take((max_doc as usize).div_ceil(64))
+            .collect();
+        let shared = split(reads);
+        let set = |docs: &[DocId]| {
+            for &doc in docs.iter().filter(|&&doc| doc < max_doc) {
+                let (word, bit) = (&words[(doc / 64) as usize], 1u64 << (doc % 64));
+                if shared {
+                    word.fetch_or(bit, Ordering::Relaxed);
+                } else {
+                    word.store(word.load(Ordering::Relaxed) | bit, Ordering::Relaxed);
+                }
+            }
+        };
+        set(&known);
+        in_parts(infos, reads, |part| {
+            read_blocks_of(inverted, part, &set)?;
+            Ok(Vec::<()>::new())
+        })?;
+        Ok(DecodedDocs::of_bits(&words))
+    }
+
+    /// `docs` in order, each once.
+    fn of_sorted(docs: &[DocId], max_doc: DocId) -> DecodedDocs {
+        let mut chunks = Vec::with_capacity(max_doc.div_ceil(CHUNK_DOCS) as usize);
+        let (mut few, mut bits) = (Vec::with_capacity(docs.len()), Vec::new());
+        let mut rest = &docs[..docs.partition_point(|&doc| doc < max_doc)];
+        for chunk in 0..max_doc.div_ceil(CHUNK_DOCS) {
+            let (docs, after) =
+                rest.split_at(rest.partition_point(|doc| doc / CHUNK_DOCS == chunk));
+            rest = after;
+            let start = if docs.len() <= FEW_DOCS {
+                few.extend(docs.iter().map(|&doc| doc as u16));
+                few.len() - docs.len()
+            } else {
+                let start = bits.len();
+                bits.resize(start + CHUNK_WORDS, 0);
+                for &doc in docs {
+                    let at = (doc % CHUNK_DOCS) as usize;
+                    bits[start + at / 64] |= 1u64 << (at % 64);
+                }
+                start
+            };
+            chunks.push(Chunk {
+                docs: docs.len() as u32,
+                start: start as u32,
+            });
+        }
+        DecodedDocs {
+            chunks: chunks.into_boxed_slice(),
+            few: few.into_boxed_slice(),
+            bits: bits.into_boxed_slice(),
+        }
+    }
+
+    /// The docs whose bits are set in `words`.
+    fn of_bits(words: &[AtomicU64]) -> DecodedDocs {
+        let mut chunks = Vec::with_capacity(words.len().div_ceil(CHUNK_WORDS));
+        let (mut few, mut bits) = (Vec::new(), Vec::new());
+        for words in words.chunks(CHUNK_WORDS) {
+            let words = words.iter().map(|word| word.load(Ordering::Relaxed));
+            let docs = words.clone().map(u64::count_ones).sum::<u32>();
+            let start = if docs as usize <= FEW_DOCS {
+                let start = few.len();
+                for (at, mut word) in words.enumerate() {
+                    while word != 0 {
+                        few.push((at as u32 * 64 + word.trailing_zeros()) as u16);
+                        word &= word - 1;
+                    }
+                }
+                start
+            } else {
+                let start = bits.len();
+                bits.extend(words);
+                bits.resize(start + CHUNK_WORDS, 0);
+                start
+            };
+            chunks.push(Chunk {
+                docs,
+                start: start as u32,
+            });
+        }
+        DecodedDocs {
+            chunks: chunks.into_boxed_slice(),
+            few: few.into_boxed_slice(),
+            bits: bits.into_boxed_slice(),
+        }
+    }
+
+    fn few(&self, chunk: &Chunk) -> &[u16] {
+        &self.few[chunk.start as usize..][..chunk.docs as usize]
+    }
+
+    fn bits(&self, chunk: &Chunk) -> &[u64] {
+        &self.bits[chunk.start as usize..][..CHUNK_WORDS]
+    }
+
+    /// The first doc at or after `target`. `at` is a cursor's place in `few`, moved on.
+    pub(super) fn next(&self, at: &mut usize, target: DocId) -> DocId {
+        let first = (target / CHUNK_DOCS) as usize;
+        for (number, chunk) in self.chunks.iter().enumerate().skip(first) {
+            if chunk.docs == 0 {
+                continue;
+            }
+            let from = if number == first {
+                target % CHUNK_DOCS
+            } else {
+                0
+            };
+            let found = if chunk.is_few() {
+                let docs = self.few(chunk);
+                let start = chunk.start as usize;
+                let near = at.saturating_sub(start).min(docs.len());
+                let next = gallop(docs, near, |&doc| u32::from(doc) < from);
+                *at = start + next;
+                docs.get(next).map(|&doc| u32::from(doc))
+            } else {
+                let words = self.bits(chunk);
+                let word = (from / 64) as usize;
+                let bits = words[word] & (!0u64 << (from % 64));
+                std::iter::once((word, bits))
+                    .chain((word + 1..CHUNK_WORDS).map(|word| (word, words[word])))
+                    .find(|&(_, bits)| bits != 0)
+                    .map(|(word, bits)| word as u32 * 64 + bits.trailing_zeros())
+            };
+            if let Some(doc) = found {
+                return number as u32 * CHUNK_DOCS + doc;
+            }
+        }
+        TERMINATED
+    }
+
+    /// Adds the docs that stand in `window` to it, one bit each from doc `start` on (a multiple of
+    /// 64).
+    pub(super) fn add_to(&self, start: DocId, window: &mut [u64]) {
+        let first_word = (start / 64) as usize;
+        let end_word = first_word + window.len();
+        let chunks = first_word / CHUNK_WORDS..end_word.div_ceil(CHUNK_WORDS);
+        for number in chunks {
+            let Some(chunk) = self.chunks.get(number) else {
+                return;
+            };
+            // the words of the window in this chunk, counted from the chunk's first
+            let before = number * CHUNK_WORDS;
+            let from = first_word.max(before) - before;
+            let to = end_word.min(before + CHUNK_WORDS) - before;
+            let window = &mut window[before + from - first_word..before + to - first_word];
+            if chunk.is_few() {
+                let docs = self.few(chunk);
+                let first = docs.partition_point(|&doc| (doc as usize) < from * 64);
+                for &doc in &docs[first..] {
+                    let Some(word) = window.get_mut(doc as usize / 64 - from) else {
+                        break;
+                    };
+                    *word |= 1u64 << (doc % 64);
+                }
+            } else {
+                for (word, docs) in window.iter_mut().zip(&self.bits(chunk)[from..to]) {
+                    *word |= docs;
+                }
+            }
+        }
+    }
+}
+
+/// The short lists by term.
+///
+/// A posting is named by its number: the lists one after the other, each in doc order.
+pub(super) struct ShortTerms {
+    lists: Box<[ShortList]>,
+    /// The number of each list's first posting, and one past the last list's.
+    starts: Box<[u32]>,
+    /// The postings in doc order: the doc in the high half, the posting's number in the low half.
+    pub(super) by_doc: Box<[u64]>,
+}
+
+struct ShortList {
+    list: UndecodedPostings,
+    /// Where each doc's positions end (the frequencies added up), after them the positions of all
+    /// docs. Decoded when a doc of the list is first asked.
+    occurrences: OnceLock<Box<[u32]>>,
+}
+
+impl ShortTerms {
+    fn open(
+        inverted: &InvertedIndexReader,
+        infos: &[&TermInfo],
+        docs: &[DocId],
+        option: IndexRecordOption,
+    ) -> io::Result<ShortTerms> {
+        let mut starts = Vec::with_capacity(infos.len() + 1);
+        let mut start = 0;
+        for info in infos {
+            starts.push(start);
+            start += info.doc_freq;
+        }
+        starts.push(start);
+        debug_assert_eq!(start as usize, docs.len());
+        let lists = infos
+            .iter()
+            .map(|info| {
+                Ok(ShortList {
+                    list: inverted.read_undecoded(info, option)?,
+                    occurrences: OnceLock::new(),
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        let mut by_doc: Box<[u64]> = (0u64..)
+            .zip(docs)
+            .map(|(posting, &doc)| (u64::from(doc) << 32) | posting)
+            .collect();
+        if by_doc.len() >= PARALLEL_SORT && on_a_pool() {
+            by_doc.par_sort_unstable();
+        } else {
+            by_doc.sort_unstable();
+        }
+        Ok(ShortTerms {
+            lists,
+            starts: starts.into_boxed_slice(),
+            by_doc,
+        })
+    }
+
+    /// The positions of `posting` in its doc, and its frequency.
+    pub(super) fn occurrences(&self, posting: u32) -> (&[u32], u32) {
+        let term = self.starts.partition_point(|&start| start <= posting) - 1;
+        let docs = (self.starts[term + 1] - self.starts[term]) as usize;
+        let at = (posting - self.starts[term]) as usize;
+        let ShortList { list, occurrences } = &self.lists[term];
+        let occurrences = occurrences.get_or_init(|| {
+            // Nothing is read here; damaged bytes panic, as they do in every list's decoder.
+            let mut postings = list.decode().expect("a term's postings are damaged");
+            let mut ends = Vec::with_capacity(docs);
+            let mut positions = Vec::new();
+            let mut end = 0;
+            while postings.doc() != TERMINATED {
+                end += postings.term_freq();
+                ends.push(end);
+                postings.append_positions_with_offset(0, &mut positions);
+                postings.advance();
+            }
+            ends.append(&mut positions);
+            ends.into_boxed_slice()
+        });
+        let (ends, positions) = occurrences.split_at(docs);
+        let start = if at == 0 { 0 } else { ends[at - 1] };
+        let end = ends[at];
+        // no positions: not asked, or not in the index
+        let positions = positions
+            .get(start as usize..end as usize)
+            .unwrap_or_default();
+        (positions, end - start)
+    }
+
+    #[cfg(test)]
+    pub(super) fn decoded_lists(&self) -> usize {
+        self.lists
+            .iter()
+            .filter(|list| list.occurrences.get().is_some())
+            .count()
+    }
+}
+
+/// A list of at least one full block, its bytes read.
+pub(super) struct LongList {
+    /// One entry of `entry_len` bytes per full block.
+    skips: OwnedBytes,
+    entry_len: usize,
+    /// The blocks: the full ones, then the rest of the docs.
+    blocks: OwnedBytes,
+    positions: OwnedBytes,
+    /// What the list was written with.
+    written: IndexRecordOption,
+    pub(super) doc_freq: u32,
+    /// Its first doc, or 0 when that was not read (its docs are in [`TermLists::decoded`]).
+    pub(super) first_doc: DocId,
+}
+
+/// A cursor's place in a [`LongList`]: a block of it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BlockPlace {
+    /// The number of positions in the blocks before it.
+    positions_before: u64,
+    /// Where it starts in `blocks`.
+    byte_offset: u32,
+    block: u32,
+}
+
+/// Lists of a cursor that keep the block they are in decoded.
+const KEPT_BLOCKS: usize = if cfg!(test) { 2 } else { 32 };
+
+/// A cursor's decode buffers, whatever the number of its lists: one block for each of the first
+/// [`KEPT_BLOCKS`] lists (the sparsest, whose blocks reach over most docs: they would be decoded
+/// again most often), and one for all others in turn.
+pub(super) struct BlockBuffers {
+    lists: usize,
+    with_freqs: bool,
+    /// The list and the block each buffer holds. Made with the buffers by the first block read.
+    held: Vec<(u32, u32)>,
+    docs: Vec<BlockDecoder>,
+    freqs: Vec<BlockDecoder>,
+    /// The blocks decoded.
+    #[cfg(test)]
+    pub(super) decoded: usize,
+}
+
+impl BlockBuffers {
+    /// For a cursor over `lists` lists, that reads the docs' frequencies if `with_freqs`.
+    pub(super) fn new(lists: usize, with_freqs: bool) -> BlockBuffers {
+        BlockBuffers {
+            lists,
+            with_freqs,
+            held: Vec::new(),
+            docs: Vec::new(),
+            freqs: Vec::new(),
+            #[cfg(test)]
+            decoded: 0,
+        }
+    }
+
+    /// The docs and frequencies (none in a list without) of the block at `place` of `list`, the
+    /// cursor's list number `at`.
+    fn block(&mut self, at: usize, list: &LongList, place: &BlockPlace) -> (&BlockDecoder, &[u32]) {
+        if self.held.is_empty() {
+            let count = self.lists.min(KEPT_BLOCKS + 1);
+            self.held = vec![(u32::MAX, u32::MAX); count];
+            self.docs = vec![BlockDecoder::default(); count];
+            if self.with_freqs {
+                self.freqs = vec![BlockDecoder::default(); count];
+            }
+        }
+        let slot = at.min(KEPT_BLOCKS);
+        let has_freqs = self.with_freqs && list.written != IndexRecordOption::Basic;
+        let block = (at as u32, place.block);
+        if self.held[slot] != block {
+            let freqs = self.freqs.get_mut(slot).filter(|_| has_freqs);
+            list.decode(place, &mut self.docs[slot], freqs);
+            self.held[slot] = block;
+            #[cfg(test)]
+            {
+                self.decoded += 1;
+            }
+        }
+        let docs = &self.docs[slot];
+        let freqs: &[u32] = if has_freqs {
+            &self.freqs[slot].output_array()[..docs.output_len]
+        } else {
+            &[]
+        };
+        (docs, freqs)
+    }
+}
+
+impl LongList {
+    fn open(list: UndecodedPostings) -> io::Result<LongList> {
+        let (skips, blocks) = split_into_skips_and_postings(list.doc_freq, list.postings)?;
+        let skips = skips.expect("a list of a full block has skip data");
+        let written = written_option(list.doc_freq, skips.len(), list.record_option);
+        Ok(LongList {
+            entry_len: skip_entry_len(written),
+            skips,
+            blocks,
+            positions: list.positions,
+            written,
+            doc_freq: list.doc_freq,
+            first_doc: 0,
+        })
+    }
+
+    fn read_first_doc(&mut self) {
+        let mut docs = BlockDecoder::default();
+        self.decode(&BlockPlace::default(), &mut docs, None);
+        self.first_doc = docs.output(0);
+    }
+
+    fn full_blocks(&self) -> u32 {
+        self.doc_freq / COMPRESSION_BLOCK_SIZE as u32
+    }
+
+    #[inline]
+    fn entry(&self, block: u32) -> &[u8] {
+        &self.skips.as_slice()[block as usize * self.entry_len..]
+    }
+
+    /// The last doc of `block`. TERMINATED after the full blocks.
+    #[inline]
+    fn last_doc(&self, block: u32) -> DocId {
+        if block < self.full_blocks() {
+            read_skip_entry_last_doc(self.entry(block))
+        } else {
+            TERMINATED
+        }
+    }
+
+    /// Decodes the block at `place` (no docs once the list is spent).
+    fn decode(
+        &self,
+        place: &BlockPlace,
+        docs: &mut BlockDecoder,
+        mut freqs: Option<&mut BlockDecoder>,
+    ) {
+        let block = place.block;
+        let doc_before = match block {
+            0 => 0,
+            _ => self.last_doc(block - 1),
+        };
+        let info = if block < self.full_blocks() {
+            read_skip_entry(self.entry(block), self.written).1
+        } else {
+            if let Some(freqs) = freqs.as_mut() {
+                // (a list without frequencies in its last block leaves the buffer as it is)
+                **freqs = BlockDecoder::with_val(1);
+                freqs.output_len = COMPRESSION_BLOCK_SIZE;
+            }
+            BlockInfo::VInt {
+                num_docs: self.doc_freq % COMPRESSION_BLOCK_SIZE as u32,
+            }
+        };
+        let data: &[u8] = match info {
+            BlockInfo::VInt { num_docs: 0 } => &[],
+            _ => &self.blocks.as_slice()[place.byte_offset as usize..],
+        };
+        decode_block(info, data, doc_before, docs, freqs);
+    }
+
+    /// Moves `place` past its block, one of the full ones.
+    #[inline]
+    fn pass_block(&self, place: &mut BlockPlace) {
+        let (_, info) = read_skip_entry(self.entry(place.block), self.written);
+        if let BlockInfo::BitPacked {
+            doc_num_bits,
+            tf_num_bits,
+            tf_sum,
+            ..
+        } = info
+        {
+            place.byte_offset += compressed_block_size(doc_num_bits + tf_num_bits) as u32;
+            place.positions_before += u64::from(tf_sum);
+        }
+        place.block += 1;
+    }
+
+    /// Moves `place` on to the block that may hold `target`. No block is decoded.
+    fn seek_block(&self, place: &mut BlockPlace, target: DocId) {
+        while self.last_doc(place.block) < target {
+            self.pass_block(place);
+        }
+    }
+
+    /// Moves `place` on to the first doc at or after `target` and returns it. (`at`, here and
+    /// below: the list's number among the cursor's.)
+    pub(super) fn seek(
+        &self,
+        at: usize,
+        place: &mut BlockPlace,
+        target: DocId,
+        buffers: &mut BlockBuffers,
+    ) -> DocId {
+        self.seek_block(place, target);
+        let (docs, _) = buffers.block(at, self, place);
+        // (the last block is padded with TERMINATED)
+        docs.output(docs.seek_within_block(target))
+    }
+
+    /// Calls `each` with the docs in `from..end`, a part of a block at a time, and moves `place`
+    /// on to the first doc after them, which is returned.
+    pub(super) fn read_docs(
+        &self,
+        at: usize,
+        place: &mut BlockPlace,
+        from: DocId,
+        end: DocId,
+        buffers: &mut BlockBuffers,
+        mut each: impl FnMut(&[DocId]),
+    ) -> DocId {
+        self.read_blocks(place, from, |list, place| {
+            let (docs, _) = buffers.block(at, list, place);
+            let (first, last) = list.part(place, from, end, docs);
+            let docs = docs.output_array();
+            each(&docs[first..last]);
+            docs.get(last).copied()
+        })
+    }
+
+    /// Calls `each` with every doc in `from..end`, the number of the list's positions before its own, and
+    /// its frequency (1 in a list without), and moves `place` on to the first doc after them,
+    /// which is returned.
+    pub(super) fn read_postings(
+        &self,
+        at: usize,
+        place: &mut BlockPlace,
+        from: DocId,
+        end: DocId,
+        buffers: &mut BlockBuffers,
+        mut each: impl FnMut(DocId, u64, u32),
+    ) -> DocId {
+        self.read_blocks(place, from, |list, place| {
+            let (docs, freqs) = buffers.block(at, list, place);
+            let (first, last) = list.part(place, from, end, docs);
+            let docs = docs.output_array();
+            if list.written != IndexRecordOption::Basic {
+                let mut position = place.positions_before
+                    + freqs[..first]
+                        .iter()
+                        .map(|&freq| u64::from(freq))
+                        .sum::<u64>();
+                for (&doc, &freq) in docs[first..last].iter().zip(&freqs[first..last]) {
+                    each(doc, position, freq);
+                    position += u64::from(freq);
+                }
+            } else {
+                docs[first..last].iter().for_each(|&doc| each(doc, 0, 1));
+            }
+            docs.get(last).copied()
+        })
+    }
+
+    /// The docs in `from..end` of the decoded block at `place`: the first, and one past the last.
+    fn part(
+        &self,
+        place: &BlockPlace,
+        from: DocId,
+        end: DocId,
+        docs: &BlockDecoder,
+    ) -> (usize, usize) {
+        let first = docs.seek_within_block(from);
+        let last = if self.last_doc(place.block) < end {
+            docs.output_len
+        } else {
+            docs.seek_within_block(end)
+        };
+        (first, last)
+    }
+
+    /// `read` on each block that may hold docs in `from..end`. It returns the block's first doc
+    /// after them, if any. The first of the list is returned.
+    fn read_blocks(
+        &self,
+        place: &mut BlockPlace,
+        from: DocId,
+        mut read: impl FnMut(&LongList, &BlockPlace) -> Option<DocId>,
+    ) -> DocId {
+        self.seek_block(place, from);
+        loop {
+            if let Some(next) = read(self, place) {
+                return next;
+            }
+            if place.block >= self.full_blocks() {
+                return TERMINATED;
+            }
+            self.pass_block(place);
+        }
+    }
+}
+
+/// Decoded blocks of positions a [`PositionReader`] holds.
+const POSITION_BLOCKS: usize = 8;
+
+/// Reads positions of the long lists. Whatever their number, it holds [`POSITION_BLOCKS`] decoded
+/// blocks: a doc after the last one asked is often in the same block, for the few lists that hold
+/// most of the docs.
+pub(super) struct PositionReader {
+    /// Per list, a block of its positions and where that starts: the last one read.
+    places: Box<[(u32, u32)]>,
+    /// The list and the block each buffer holds.
+    held: [(u32, u32); POSITION_BLOCKS],
+    buffers: Box<[BlockDecoder]>,
+    /// The buffer that is filled next.
+    turn: usize,
+}
+
+impl PositionReader {
+    pub(super) fn new(lists: &TermLists) -> PositionReader {
+        PositionReader {
+            places: vec![(0, 0); lists.long.len()].into_boxed_slice(),
+            held: [(u32::MAX, u32::MAX); POSITION_BLOCKS],
+            buffers: vec![BlockDecoder::default(); POSITION_BLOCKS].into_boxed_slice(),
+            turn: 0,
+        }
+    }
+
+    /// Appends to `output` the positions of a doc of list `at`, each plus `offset`: its `freq`
+    /// ones after the list's first `before` ([`LongList::read_postings`]).
+    pub(super) fn append(
+        &mut self,
+        lists: &TermLists,
+        at: u32,
+        before: u64,
+        freq: u32,
+        offset: u32,
+        output: &mut Vec<u32>,
+    ) {
+        let mut bytes = lists.long[at as usize].positions.as_slice();
+        if bytes.is_empty() {
+            return; // no positions: not asked, or not in the index
+        }
+        let widths_len = VInt::deserialize(&mut bytes)
+            .expect("a term's positions are damaged")
+            .0 as usize;
+        let (widths, positions) = bytes.split_at(widths_len);
+        let mut block = (before / COMPRESSION_BLOCK_SIZE as u64) as u32;
+        let mut first = (before % COMPRESSION_BLOCK_SIZE as u64) as usize;
+        let mut left = freq as usize;
+        let mut position = offset;
+        while left > 0 {
+            let part = left.min(COMPRESSION_BLOCK_SIZE - first);
+            let decoded = self.block(at, block, widths, positions).output_array();
+            output.extend(decoded[first..first + part].iter().map(|&delta| {
+                position += delta;
+                position
+            }));
+            left -= part;
+            first = 0;
+            block += 1;
+        }
+    }
+
+    /// Block `block` of the positions of list `at`, decoded.
+    fn block(&mut self, at: u32, block: u32, widths: &[u8], positions: &[u8]) -> &BlockDecoder {
+        if let Some(held) = self.held.iter().position(|&held| held == (at, block)) {
+            return &self.buffers[held];
+        }
+        let place = &mut self.places[at as usize];
+        if place.0 > block {
+            *place = (0, 0); // a doc asked again
+        }
+        let passed = &widths[place.0 as usize..block as usize];
+        let bits: usize = passed.iter().map(|&width| usize::from(width)).sum();
+        *place = (block, place.1 + (bits * COMPRESSION_BLOCK_SIZE / 8) as u32);
+        let data = &positions[place.1 as usize..];
+        let turn = self.turn;
+        self.turn = (turn + 1) % POSITION_BLOCKS;
+        self.held[turn] = (at, block);
+        let buffer = &mut self.buffers[turn];
+        match widths.get(block as usize) {
+            Some(&width) => {
+                buffer.uncompress_block_unsorted(data, width, false);
+            }
+            None => buffer.uncompress_vint_unsorted_until_end(data),
+        }
+        buffer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    use super::*;
+
+    /// Built either way, the docs are those given, for every reader; few of them take 2 bytes each,
+    /// whatever the size of the segment.
+    #[test]
+    fn decoded_docs_in_chunks() {
+        let mut rng = StdRng::seed_from_u64(75);
+        let max_doc = 5 * CHUNK_DOCS + 1000;
+        // chunks of few docs, exactly the most a list of them holds, one more, all, and none
+        let mut docs: Vec<DocId> = (0..300).map(|_| rng.random_range(0..CHUNK_DOCS)).collect();
+        docs.extend((0..FEW_DOCS as u32).map(|at| CHUNK_DOCS + at * 16));
+        docs.extend((0..=FEW_DOCS as u32).map(|at| 2 * CHUNK_DOCS + at * 15));
+        docs.extend(3 * CHUNK_DOCS..4 * CHUNK_DOCS);
+        docs.extend([5 * CHUNK_DOCS, max_doc - 1]);
+        docs.sort_unstable();
+        docs.dedup();
+        let words: Vec<AtomicU64> = (0..max_doc.div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        for &doc in &docs {
+            words[(doc / 64) as usize].fetch_or(1 << (doc % 64), Ordering::Relaxed);
+        }
+        for decoded in [
+            DecodedDocs::of_sorted(&docs, max_doc),
+            DecodedDocs::of_bits(&words),
+        ] {
+            assert_eq!(decoded.bits.len(), 2 * CHUNK_WORDS);
+            assert!(decoded.few.len() <= 300 + FEW_DOCS + 2);
+            let after = |target: DocId| {
+                let at = docs.partition_point(|&doc| doc < target);
+                docs.get(at).copied().unwrap_or(TERMINATED)
+            };
+            for step in [1, 7, 900, 40_000, CHUNK_DOCS] {
+                let (mut at, mut target) = (0, 0);
+                while target < max_doc + 100 {
+                    let next = decoded.next(&mut at, target);
+                    assert_eq!(next, after(target), "step {step} target {target}");
+                    if next == TERMINATED {
+                        break;
+                    }
+                    target = next + step;
+                }
+            }
+            for window in [1usize << 10, 1 << 16, 1 << 18] {
+                for start in (0..max_doc).step_by(window) {
+                    let mut got = vec![0u64; window / 64];
+                    decoded.add_to(start, &mut got);
+                    let mut want = vec![0u64; window / 64];
+                    let first = docs.partition_point(|&doc| doc < start);
+                    for doc in docs[first..].iter().map(|doc| (doc - start) as usize) {
+                        if doc >= window {
+                            break;
+                        }
+                        want[doc / 64] |= 1 << (doc % 64);
+                    }
+                    assert_eq!(got, want, "window {window} from {start}");
+                }
+            }
+        }
+        // a rare word in a big segment
+        let rare = DecodedDocs::of_sorted(&[5, 7_000_000], 8_000_000);
+        assert_eq!((rare.few.len(), rare.bits.len()), (2, 0));
+    }
+}

@@ -124,6 +124,50 @@ impl Default for BlockInfo {
     }
 }
 
+/// Bytes of one full block's entry in the skip data.
+#[inline]
+pub(crate) fn skip_entry_len(skip_info: IndexRecordOption) -> usize {
+    match skip_info {
+        IndexRecordOption::Basic => 5,
+        IndexRecordOption::WithFreqs => 8,
+        IndexRecordOption::WithFreqsAndPositions => 12,
+    }
+}
+
+/// The last doc of the entry at the start of `bytes`.
+#[inline]
+pub(crate) fn read_skip_entry_last_doc(bytes: &[u8]) -> DocId {
+    read_u32(bytes)
+}
+
+/// The last doc and the info of the full block whose entry starts `bytes`.
+#[inline]
+pub(crate) fn read_skip_entry(bytes: &[u8], skip_info: IndexRecordOption) -> (DocId, BlockInfo) {
+    let (doc_num_bits, strict_delta_encoded) = decode_bitwidth(bytes[4]);
+    let (tf_num_bits, tf_sum, block_wand) = match skip_info {
+        IndexRecordOption::Basic => (0, 0, None),
+        IndexRecordOption::WithFreqs => (bytes[5], 0, Some((bytes[6], bytes[7]))),
+        IndexRecordOption::WithFreqsAndPositions => (
+            bytes[5],
+            read_u32(&bytes[6..10]),
+            Some((bytes[10], bytes[11])),
+        ),
+    };
+    let (block_wand_fieldnorm_id, block_wand_term_freq) = match block_wand {
+        Some((fieldnorm_id, max_tf_code)) => (fieldnorm_id, decode_block_wand_max_tf(max_tf_code)),
+        None => (0, 0),
+    };
+    let block_info = BlockInfo::BitPacked {
+        doc_num_bits,
+        strict_delta_encoded,
+        tf_num_bits,
+        tf_sum,
+        block_wand_fieldnorm_id,
+        block_wand_term_freq,
+    };
+    (read_skip_entry_last_doc(bytes), block_info)
+}
+
 impl SkipReader {
     pub fn new(data: OwnedBytes, doc_freq: u32, skip_info: IndexRecordOption) -> SkipReader {
         let mut skip_reader = SkipReader {
@@ -203,53 +247,10 @@ impl SkipReader {
     }
 
     fn read_block_info(&mut self) {
-        let bytes = self.owned_read.as_slice();
-        let advance_len: usize;
-        self.last_doc_in_block = read_u32(bytes);
-        let (doc_num_bits, strict_delta_encoded) = decode_bitwidth(bytes[4]);
-        match self.skip_info {
-            IndexRecordOption::Basic => {
-                advance_len = 5;
-                self.block_info = BlockInfo::BitPacked {
-                    doc_num_bits,
-                    strict_delta_encoded,
-                    tf_num_bits: 0,
-                    tf_sum: 0,
-                    block_wand_fieldnorm_id: 0,
-                    block_wand_term_freq: 0,
-                };
-            }
-            IndexRecordOption::WithFreqs => {
-                let tf_num_bits = bytes[5];
-                let block_wand_fieldnorm_id = bytes[6];
-                let block_wand_term_freq = decode_block_wand_max_tf(bytes[7]);
-                advance_len = 8;
-                self.block_info = BlockInfo::BitPacked {
-                    doc_num_bits,
-                    strict_delta_encoded,
-                    tf_num_bits,
-                    tf_sum: 0,
-                    block_wand_fieldnorm_id,
-                    block_wand_term_freq,
-                };
-            }
-            IndexRecordOption::WithFreqsAndPositions => {
-                let tf_num_bits = bytes[5];
-                let tf_sum = read_u32(&bytes[6..10]);
-                let block_wand_fieldnorm_id = bytes[10];
-                let block_wand_term_freq = decode_block_wand_max_tf(bytes[11]);
-                advance_len = 12;
-                self.block_info = BlockInfo::BitPacked {
-                    doc_num_bits,
-                    strict_delta_encoded,
-                    tf_num_bits,
-                    tf_sum,
-                    block_wand_fieldnorm_id,
-                    block_wand_term_freq,
-                };
-            }
-        }
-        self.owned_read.advance(advance_len);
+        let (last_doc, block_info) = read_skip_entry(self.owned_read.as_slice(), self.skip_info);
+        self.last_doc_in_block = last_doc;
+        self.block_info = block_info;
+        self.owned_read.advance(skip_entry_len(self.skip_info));
     }
 
     pub fn block_info(&self) -> BlockInfo {

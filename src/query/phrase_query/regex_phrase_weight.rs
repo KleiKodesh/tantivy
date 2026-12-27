@@ -7,13 +7,13 @@ use crate::fieldnorm::FieldNormReader;
 use crate::index::SegmentReader;
 use crate::query::bm25::Bm25Weight;
 use crate::query::explanation::does_not_match;
-use crate::query::union::PositionedTermUnion;
+use crate::query::union::{DocUnion, TermLists};
 use crate::query::{AutomatonWeight, EmptyScorer, Explanation, Scorer, Weight};
-use crate::schema::Field;
+use crate::schema::{Field, IndexRecordOption};
 use crate::{DocId, DocSet, Score};
 
 /// The `RegexPhraseWeight` is the weight associated to a regex phrase query.
-/// Each position's terms are read through a [`PositionedTermUnion`].
+/// Each position's terms are read through a [`DocUnion`].
 pub struct RegexPhraseWeight {
     field: Field,
     phrase_terms: Vec<(usize, Arc<Regex>)>,
@@ -54,7 +54,7 @@ impl RegexPhraseWeight {
         &self,
         reader: &SegmentReader,
         boost: Score,
-    ) -> crate::Result<Option<PhraseScorer<PositionedTermUnion>>> {
+    ) -> crate::Result<Option<PhraseScorer<DocUnion>>> {
         let similarity_weight_opt = self
             .similarity_weight_opt
             .as_ref()
@@ -73,9 +73,13 @@ impl RegexPhraseWeight {
             if term_infos.is_empty() {
                 return Ok(None);
             }
-            let union = PositionedTermUnion::open(&inverted_index, &term_infos, reader.max_doc())?;
-
-            posting_lists.push((offset, union));
+            let lists = TermLists::open(
+                &inverted_index,
+                &term_infos,
+                IndexRecordOption::WithFreqsAndPositions,
+                reader.max_doc(),
+            )?;
+            posting_lists.push((offset, DocUnion::new(Arc::new(lists))));
         }
 
         Ok(Some(PhraseScorer::new(

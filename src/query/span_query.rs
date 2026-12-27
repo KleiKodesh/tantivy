@@ -4,7 +4,7 @@
 //! prefix/suffix walk).
 //!
 //! Each slot's matching terms are unioned into one positioned posting list
-//! ("any word of this slot", a `PositionedTermUnion`, as in
+//! ("any word of this slot", a [`DocUnion`], as in
 //! `RegexPhraseQuery`), read as far as the slots ask. Slots are intersected by
 //! doc, then each candidate doc's positions are checked against per-gap
 //! distances.
@@ -37,9 +37,10 @@ use crate::docset::{DocSet, TERMINATED};
 use crate::index::SegmentReader;
 use crate::postings::{Postings, TermInfo};
 use crate::query::explanation::does_not_match;
-use crate::query::union::PositionedTermUnion;
+use crate::query::union::{DocUnion, TermLists};
 use crate::query::{
-    AutomatonWeight, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight,
+    AutomatonWeight, EmptyScorer, EnableScoring, Explanation, Query, Scorer, SharedTermLists,
+    Weight,
 };
 use crate::schema::{Field, IndexRecordOption, Term};
 use crate::{DocId, Score};
@@ -49,6 +50,14 @@ use crate::{DocId, Score};
 pub trait SpanTermSource: Send + Sync + 'static {
     /// The term infos this slot matches in `reader`'s segment.
     fn match_term_infos(&self, reader: &SegmentReader) -> crate::Result<Vec<TermInfo>>;
+
+    /// Reports the terms this slot matches in `reader`'s segment to whatever
+    /// collects them (a [`MatchedTermsSink`](crate::query::MatchedTermsSink)),
+    /// as [`match_term_infos`](Self::match_term_infos) does; false when there
+    /// are none.
+    fn report_terms(&self, reader: &SegmentReader) -> crate::Result<bool> {
+        Ok(!self.match_term_infos(reader)?.is_empty())
+    }
 }
 
 impl<A> SpanTermSource for AutomatonWeight<A>
@@ -58,6 +67,10 @@ where
 {
     fn match_term_infos(&self, reader: &SegmentReader) -> crate::Result<Vec<TermInfo>> {
         self.get_match_term_infos(reader)
+    }
+
+    fn report_terms(&self, reader: &SegmentReader) -> crate::Result<bool> {
+        self.report_match_terms(reader)
     }
 }
 
@@ -162,6 +175,7 @@ impl Query for SpanQuery {
             gaps: self.gaps.clone(),
             ordered: self.ordered,
             window: self.window,
+            lists: SharedTermLists::default(),
         }))
     }
 }
@@ -172,29 +186,55 @@ struct SpanWeight {
     gaps: Vec<u32>,
     ordered: bool,
     window: Option<u32>,
+    /// Each slot's, shared by the scorers of a segment.
+    lists: SharedTermLists,
 }
 
 impl SpanWeight {
-    fn span_scorer(
-        &self,
-        reader: &SegmentReader,
-        boost: Score,
-    ) -> crate::Result<Option<SpanScorer>> {
+    /// Opens every slot's lists in `reader`'s segment. None: a slot has no term there.
+    fn open_lists(&self, reader: &SegmentReader) -> crate::Result<Option<Vec<TermLists>>> {
         let inverted_index = reader.inverted_index(self.field)?;
         // Expansion caps are each slot's own business (an AutomatonWeight
         // slot caps by rank); a span never fails for being broad.
-        let mut slots = Vec::with_capacity(self.slots.len());
+        let mut lists = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
             let term_infos = slot.match_term_infos(reader)?;
             if term_infos.is_empty() {
                 return Ok(None); // a slot with no terms can't match
             }
-            slots.push(PositionedTermUnion::open(
+            lists.push(TermLists::open(
                 &inverted_index,
                 &term_infos,
+                IndexRecordOption::WithFreqsAndPositions,
                 reader.max_doc(),
             )?);
         }
+        Ok(Some(lists))
+    }
+
+    fn span_scorer(
+        &self,
+        reader: &SegmentReader,
+        boost: Score,
+    ) -> crate::Result<Option<SpanScorer>> {
+        let mut opened = false;
+        let lists = self.lists.get_or_open(reader.segment_id(), || {
+            opened = true;
+            self.open_lists(reader)
+        })?;
+        if !opened {
+            // what was matched is reported by every scorer (a sink may have
+            // been drained since)
+            for slot in &self.slots {
+                if !slot.report_terms(reader)? {
+                    break;
+                }
+            }
+        }
+        let Some(lists) = lists else {
+            return Ok(None);
+        };
+        let slots = lists.into_iter().map(DocUnion::new).collect();
         Ok(Some(SpanScorer::new(
             slots,
             self.gaps.clone(),
@@ -212,7 +252,7 @@ impl Weight for SpanWeight {
     /// segments) needs each slot's terms of every segment.
     fn collect_matched_terms(&self, reader: &SegmentReader) -> crate::Result<()> {
         for slot in &self.slots {
-            slot.match_term_infos(reader)?;
+            slot.report_terms(reader)?;
         }
         Ok(())
     }
@@ -237,7 +277,7 @@ impl Weight for SpanWeight {
 
 /// Leapfrog intersection of the slot unions + per-doc span check.
 struct SpanScorer {
-    slots: Vec<PositionedTermUnion>,
+    slots: Vec<DocUnion>,
     gaps: Vec<u32>,
     ordered: bool,
     window: Option<u32>,
@@ -256,7 +296,7 @@ struct SpanScorer {
 
 impl SpanScorer {
     fn new(
-        slots: Vec<PositionedTermUnion>,
+        slots: Vec<DocUnion>,
         gaps: Vec<u32>,
         ordered: bool,
         window: Option<u32>,
