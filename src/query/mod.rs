@@ -44,7 +44,8 @@ pub use query_grammar::Occur;
 
 pub use self::all_query::{AllQuery, AllScorer, AllWeight};
 pub use self::automaton_weight::{
-    term_in_doc_ranges, AutomatonWeight, ExpansionRank, MatchedTermsSink, TermScope,
+    term_in_doc_ranges, AutomatonWeight, ExpansionRank, MatchedTermsSink, ScopeRanges,
+    TermScope,
 };
 pub use self::span_query::{ExactTermSource, SpanQuery, SpanTermSource};
 pub use self::bitset::BitSetDocSet;

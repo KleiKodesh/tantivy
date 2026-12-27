@@ -727,7 +727,7 @@ mod tests {
         let every = search(&index, &query)?;
         for (first, last) in [(0, 0), (130, 131), (1000, 1400), (4990, 9000)] {
             let mut scoped = query.clone();
-            let ranges = move |_: &crate::SegmentReader| Ok(Some(vec![(first, last)]));
+            let ranges = move |_: &crate::SegmentReader| Ok(Some([(first, last)].into()));
             scoped.set_doc_scope(Some(TermScope(Arc::new(ranges))));
             let expected: Vec<u32> = every
                 .iter()
@@ -737,7 +737,7 @@ mod tests {
             assert_eq!(search(&index, &scoped)?, expected, "{first}..={last}");
         }
         let mut nothing = query.clone();
-        nothing.set_doc_scope(Some(TermScope(Arc::new(|_| Ok(Some(Vec::new()))))));
+        nothing.set_doc_scope(Some(TermScope(Arc::new(|_| Ok(Some([].into()))))));
         assert!(search(&index, &nothing)?.is_empty());
         assert_eq!(search(&index, &query)?, every);
         Ok(())

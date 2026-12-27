@@ -2,7 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tantivy_fst::Automaton;
@@ -138,14 +138,18 @@ impl fmt::Debug for MatchedTermsSink {
 /// edit distance of a fuzzy match). See [`AutomatonWeight::set_max_expansions`].
 pub type ExpansionRank = Arc<dyn Fn(&[u8]) -> u32 + Send + Sync>;
 
-/// The documents a capped expansion counts terms in (see
-/// [`AutomatonWeight::set_term_scope`]): for a segment, its doc ranges
-/// (inclusive, sorted, not overlapping), or None for the whole segment.
+/// The documents a search is limited to, as far as its terms go: their posting lists are read there
+/// alone ([`TermScope::docs_of`]), and a capped expansion counts only terms with a document there
+/// ([`AutomatonWeight::set_term_scope`]). For a segment, its doc ranges (inclusive, sorted, not
+/// overlapping), or None for the whole segment.
 #[derive(Clone)]
 pub struct TermScope(
     #[allow(clippy::type_complexity)]
-    pub Arc<dyn Fn(&SegmentReader) -> crate::Result<Option<Vec<(DocId, DocId)>>> + Send + Sync>,
+    pub Arc<dyn Fn(&SegmentReader) -> crate::Result<Option<ScopeRanges>> + Send + Sync>,
 );
+
+/// A segment's doc ranges (first and last doc), shared by all who ask for them.
+pub type ScopeRanges = Arc<[(DocId, DocId)]>;
 
 impl TermScope {
     /// The docs from the first of `scope` in `segment` to its last; every doc without a scope.
@@ -199,7 +203,7 @@ pub fn term_in_doc_ranges(
 }
 
 /// Per walked dictionary: the doc ranges its terms must reach (None: any doc).
-type Scopes = Vec<Option<Vec<(DocId, DocId)>>>;
+type Scopes = Vec<Option<ScopeRanges>>;
 
 /// Whether a term read from dictionary `at` reaches its scope.
 fn in_scope(
@@ -239,6 +243,8 @@ pub struct AutomatonWeight<A> {
     // When set, a capped expansion keeps (and counts toward the cap) only
     // the terms with a document in the scope.
     term_scope: Option<TermScope>,
+    // See `set_cancel_flag`.
+    cancel: Option<Arc<AtomicBool>>,
     // The expansion over `cap_segments`, computed by the first scorer.
     global_terms: OnceLock<crate::Result<GlobalTerms>>,
     // Each segment's matched terms, read by its first scorer: the other
@@ -321,6 +327,7 @@ where
             pinned_terms: Vec::new(),
             cap_segments: None,
             term_scope: None,
+            cancel: None,
             global_terms: OnceLock::new(),
             segment_terms: SegmentMemo::default(),
         }
@@ -343,6 +350,7 @@ where
             pinned_terms: Vec::new(),
             cap_segments: None,
             term_scope: None,
+            cancel: None,
             global_terms: OnceLock::new(),
             segment_terms: SegmentMemo::default(),
         }
@@ -423,6 +431,14 @@ where
     pub fn set_term_scope(&mut self, scope: TermScope) {
         self.segment_terms.clear();
         self.term_scope = Some(scope);
+    }
+
+    /// Once `cancel` is set, the postings that settle which terms a full cap keeps are no longer
+    /// read. The terms kept are then not the best: for a search whose result is dropped when it is
+    /// cancelled. (The walk itself is ended by the automaton.)
+    pub fn set_cancel_flag(&mut self, cancel: Arc<AtomicBool>) {
+        self.segment_terms.clear();
+        self.cancel = Some(cancel);
     }
 
     /// The primary key the cap sorts by (e.g. a fuzzy match's edit distance).
@@ -552,7 +568,8 @@ where
             if groups.len() > room {
                 truncated = true;
                 // the cut is decided by doc counts: a group of several terms counts each doc once
-                settle_cut(indexes, &mut groups, room, self.pinned_terms.len())?;
+                let cancel = self.cancel.as_deref();
+                settle_cut(indexes, &mut groups, room, self.pinned_terms.len(), cancel)?;
                 groups.sort_unstable_by(|a, b| {
                     b.doc_freq
                         .cmp(&a.doc_freq)
@@ -646,7 +663,8 @@ where
                 .iter_mut()
                 .map(|s| std::mem::replace(&mut s.2, StrippedGroup::new(Vec::new())))
                 .collect();
-            settle_cut(indexes, &mut tied, cap - first, self.pinned_terms.len())?;
+            let cancel = self.cancel.as_deref();
+            settle_cut(indexes, &mut tied, cap - first, self.pinned_terms.len(), cancel)?;
             for (slot, group) in slots[first..end].iter_mut().zip(tied) {
                 slot.2 = group;
             }
@@ -1186,12 +1204,14 @@ impl StrippedGroup {
 /// Any count between the exact one and the sum sorts such a group on the same
 /// side of the cut, so only the groups in between are read. `pins`: the cut
 /// is also settled for each room down to `room - pins` (each pinned term
-/// missing from the kept groups takes the worst kept group's slot).
+/// missing from the kept groups takes the worst kept group's slot). `cancel`:
+/// once set nothing more is read, and the counts are of no use.
 fn settle_cut(
     indexes: &[&InvertedIndexReader],
     groups: &mut [StrippedGroup],
     room: usize,
     pins: usize,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
     for room in room.saturating_sub(pins).max(1)..=room {
         if groups.len() <= room {
@@ -1207,8 +1227,10 @@ fn settle_cut(
             .filter(|g| g.doc_freq >= out_below && g.min_docs() <= in_above)
             .collect();
         let settle = |group: &mut StrippedGroup| -> io::Result<()> {
-            group.doc_freq = union_doc_freq(indexes, &group.terms, &group.infos)?;
-            group.exact = true;
+            if let Some(docs) = union_doc_freq(indexes, &group.terms, &group.infos, cancel)? {
+                group.doc_freq = docs;
+                group.exact = true;
+            }
             Ok(())
         };
         // (a thread of no pool reads them itself: rayon would start its global pool)
@@ -1222,19 +1244,35 @@ fn settle_cut(
     Ok(())
 }
 
+/// More docs of one form than this (64 KB) are counted in a bit per doc of the
+/// segment, so a thread holds that at most, however many postings a form has.
+const LISTED_DOCS: usize = if cfg!(test) { 16 } else { 1 << 14 };
+
 /// The docs holding any of `terms` (one zero-width-stripped form), each
 /// counted once, summed over `indexes` (segments hold disjoint docs).
 /// `infos`: each term's infos as the walk read them (aligned with `terms`;
-/// None: looked up).
+/// None: looked up). None once `cancel` is set (asked before every block).
 fn union_doc_freq(
     indexes: &[&InvertedIndexReader],
     terms: &[Vec<u8>],
     infos: &[Option<Vec<(u32, TermInfo)>>],
-) -> io::Result<u64> {
+    cancel: Option<&AtomicBool>,
+) -> io::Result<Option<u64>> {
+    let is_cancelled = || cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+    let set = |docs: &mut Vec<DocId>, bits: &mut Vec<u64>| {
+        for doc in docs.drain(..) {
+            let word = (doc / 64) as usize;
+            if word >= bits.len() {
+                bits.resize(word + 1, 0);
+            }
+            bits[word] |= 1 << (doc % 64);
+        }
+    };
     let mut total = 0u64;
-    let mut docs = Vec::new();
+    let (mut docs, mut bits) = (Vec::new(), Vec::new());
     for (at, inverted) in indexes.iter().enumerate() {
         docs.clear();
+        bits.clear();
         for (term, walked) in terms.iter().zip(infos) {
             let info = match walked {
                 Some(walked) => walked
@@ -1249,17 +1287,28 @@ fn union_doc_freq(
             let mut postings =
                 inverted.read_block_postings_from_terminfo(&info, IndexRecordOption::Basic)?;
             while !postings.docs().is_empty() {
+                if is_cancelled() {
+                    return Ok(None);
+                }
                 docs.extend_from_slice(postings.docs());
+                if docs.len() > LISTED_DOCS {
+                    set(&mut docs, &mut bits);
+                }
                 postings.advance();
             }
         }
-        // (the stable sort takes each term's docs, in order already, as one run: many terms are
-        // merged in pairs, not one after the other into a growing list)
-        docs.sort();
-        docs.dedup();
-        total += docs.len() as u64;
+        if bits.is_empty() {
+            // (the stable sort takes each term's docs, in order already, as one run: many terms are
+            // merged in pairs, not one after the other into a growing list)
+            docs.sort();
+            docs.dedup();
+            total += docs.len() as u64;
+        } else {
+            set(&mut docs, &mut bits);
+            total += bits.iter().map(|word| u64::from(word.count_ones())).sum::<u64>();
+        }
     }
-    Ok(total)
+    Ok(Some(total))
 }
 
 /// Groups a level's terms by their zero-width-stripped form, keeping the
@@ -1578,7 +1627,15 @@ mod tests {
         };
         let mut exact = groups()?;
         for g in exact.iter_mut() {
-            g.doc_freq = super::union_doc_freq(&[&inverted], &g.terms, &g.infos)?;
+            let docs = super::union_doc_freq(&[&inverted], &g.terms, &g.infos, None)?;
+            g.doc_freq = docs.expect("not cancelled");
+        }
+        // a cancelled search reads none of them
+        let mut cancelled = groups()?;
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        super::settle_cut(&[&inverted], &mut cancelled, 10, 0, Some(&flag))?;
+        for (cancelled, summed) in cancelled.iter().zip(groups()?) {
+            assert_eq!(cancelled.doc_freq, summed.doc_freq);
         }
         let exact_kept = |room: usize| {
             let mut g = groups().unwrap();
@@ -1591,7 +1648,7 @@ mod tests {
         for room in 1..40 {
             for pins in [0, 2] {
                 let mut settled = groups()?;
-                super::settle_cut(&[&inverted], &mut settled, room, pins)?;
+                super::settle_cut(&[&inverted], &mut settled, room, pins, None)?;
                 read_fewer |= settled
                     .iter()
                     .zip(&exact)

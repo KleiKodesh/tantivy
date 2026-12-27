@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use super::term_lists::DecodedDocs;
 use super::term_lists::{
-    count_postings_read, gallop, summed_docs, BlockBuffers, BlockPlace, LongList, PositionReader,
-    ShortTerms,
+    gallop, summed_docs, BlockBuffers, BlockPlace, LongList, PositionReader, ShortTerms,
 };
 use super::TermLists;
 use crate::docset::{DocSet, TERMINATED};
@@ -507,7 +506,7 @@ impl TermsReader {
 
     /// Puts what was listed, one list after the other, in doc order.
     fn sort_listed(&mut self) {
-        count_postings_read(self.listed.len() as u64);
+        self.buffers.postings.0 += self.listed.len() as u64;
         if self.next.len() > 1 {
             self.listed.sort_unstable_by_key(|listed| listed.doc);
         }
