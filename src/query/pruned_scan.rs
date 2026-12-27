@@ -69,6 +69,11 @@ pub trait FirstPlaces {
     /// document needs went up.
     fn offer(&mut self, doc: DocId, score: TieredScore) -> bool;
 
+    /// From here on the scan may pass documents over without offering them. Until it calls this,
+    /// every document that is kept is offered, with its score, whether it can take a place or not.
+    /// Called for every range of which documents are passed over.
+    fn skips(&mut self) {}
+
     /// True ends the scan (asked every now and then).
     fn is_stopped(&self) -> bool {
         false
@@ -101,8 +106,9 @@ enum Candidates {
 /// The clauses do not decide what matches: the query's own scorer does. Once the places are taken,
 /// a document must beat the last of them. The costliest clauses whose bounds together do not reach
 /// that are left out (as MaxScore does): only the documents of the others are looked at, or the
-/// query's where these are fewer. Such a document is given up as soon as the clauses asked so far, and the bounds of the others, do not
-/// reach a place.
+/// query's where these are fewer. Such a document is given up as soon as the clauses asked so far,
+/// and the bounds of the others, do not reach a place. Places that also want the documents that
+/// take none are told when the first is given up ([`FirstPlaces::skips`]).
 ///
 /// Unlike [Block-WAND](crate::query::Weight::for_each_pruning), the scores are summed in the order
 /// of the clauses, equal scores are left to the places to order, and a clause is anything with a
@@ -138,6 +144,14 @@ fn seek(scorer: &mut dyn Scorer, target: DocId) -> DocId {
         scorer.seek(target)
     } else {
         scorer.doc()
+    }
+}
+
+/// Tells `places`, once, that documents are passed over.
+fn skip(places: &mut dyn FirstPlaces, skips: &mut bool) {
+    if !*skips {
+        *skips = true;
+        places.skips();
     }
 }
 
@@ -223,7 +237,8 @@ impl PrunedScan {
     /// the places stopped the scan (it goes on from there), [`TERMINATED`] when there is none.
     pub fn run(&mut self, range: Range<DocId>, places: &mut dyn FirstPlaces) -> DocId {
         let mut doc = range.start;
-        let mut candidates = self.candidates(doc, places);
+        let mut skips = false;
+        let mut candidates = self.lead(doc, places, &mut skips);
         while doc < range.end {
             self.steps += 1;
             if self.steps >= STEPS_PER_LOOK {
@@ -231,7 +246,7 @@ impl PrunedScan {
                 if places.is_stopped() {
                     return doc;
                 }
-                candidates = self.candidates(doc, places);
+                candidates = self.lead(doc, places, &mut skips);
             }
             doc = match candidates {
                 Candidates::None => return TERMINATED,
@@ -246,7 +261,8 @@ impl PrunedScan {
                 return doc;
             }
             let gated = self.enter(doc);
-            if !self.ask(doc, gated, false, places) {
+            if !self.ask(doc, gated, false, skips, places) {
+                skip(places, &mut skips);
                 doc += 1;
                 continue;
             }
@@ -255,15 +271,25 @@ impl PrunedScan {
                 doc = matching;
                 continue;
             }
-            if places.keeps(doc)
-                && self.ask(doc, gated, true, places)
-                && places.offer(doc, TieredScore::sum(self.scores.iter().copied()))
-            {
-                candidates = self.candidates(doc + 1, places);
+            if places.keeps(doc) {
+                if !self.ask(doc, gated, true, skips, places) {
+                    skip(places, &mut skips);
+                } else if places.offer(doc, TieredScore::sum(self.scores.iter().copied())) {
+                    candidates = self.lead(doc + 1, places, &mut skips);
+                }
             }
             doc += 1;
         }
         doc
+    }
+
+    /// [`candidates`](Self::candidates), for a scan that goes by them.
+    fn lead(&self, doc: DocId, places: &mut dyn FirstPlaces, skips: &mut bool) -> Candidates {
+        let candidates = self.candidates(doc, places);
+        if matches!(candidates, Candidates::None | Candidates::Without(_)) {
+            skip(places, skips);
+        }
+        candidates
     }
 
     /// Which documents from `doc` on can take a place.
@@ -311,16 +337,29 @@ impl PrunedScan {
     }
 
     /// Asks the slow clauses, or the others, for their scores of `doc` (the first `gated` do not
-    /// count). False as soon as it can't take a place.
-    fn ask(&mut self, doc: DocId, gated: usize, slow: bool, places: &dyn FirstPlaces) -> bool {
+    /// count). False as soon as it can't take a place; as long as nothing was passed over
+    /// (`skips`), only when that spares a clause.
+    fn ask(
+        &mut self,
+        doc: DocId,
+        gated: usize,
+        slow: bool,
+        skips: bool,
+        places: &dyn FirstPlaces,
+    ) -> bool {
         let asked = if slow { &self.slow } else { &self.quick };
+        let is_last_stage = slow || self.slow.is_empty();
         let open = places.is_open();
         for (at, &clause) in asked.iter().enumerate() {
             if clause >= gated {
                 self.scores[clause] = self.clauses[clause].score(doc);
             }
             // (after 1, 2, 4, ... clauses: each look adds up all of them)
-            if !open && ((at + 1).is_power_of_two() || at + 1 == asked.len()) {
+            let is_last = at + 1 == asked.len();
+            if open || (is_last && is_last_stage && !skips) {
+                continue;
+            }
+            if (at + 1).is_power_of_two() || is_last {
                 let bound = TieredScore::sum(self.scores.iter().copied());
                 if !places.admits(doc, bound) {
                     return false;
@@ -547,6 +586,69 @@ mod tests {
                 places.iter().map(bits).collect()
             };
             assert_eq!(bits(&best.places), bits(&expected), "round {round}");
+        }
+    }
+
+    /// Every document offered until the scan passes one over.
+    struct Recording {
+        best: Best,
+        offered: Vec<(DocId, TieredScore)>,
+        skips: bool,
+    }
+
+    impl FirstPlaces for Recording {
+        fn admits(&self, doc: DocId, bound: TieredScore) -> bool {
+            self.best.admits(doc, bound)
+        }
+        fn keeps(&mut self, doc: DocId) -> bool {
+            self.best.keeps(doc)
+        }
+        fn offer(&mut self, doc: DocId, score: TieredScore) -> bool {
+            if !self.skips {
+                self.offered.push((doc, score));
+            }
+            self.best.offer(doc, score)
+        }
+        fn skips(&mut self) {
+            self.skips = true;
+        }
+    }
+
+    #[test]
+    fn offers_every_document_until_it_skips() {
+        let scan = |score_of: fn(DocId) -> Score, bound: Score, slow: bool| {
+            let docs = (0..5000).map(|doc| (doc, score(0.0, score_of(doc))));
+            let clause = ListClause {
+                bound: score(0.0, bound),
+                slow,
+                ..ListClause::new(docs.collect())
+            };
+            let mut places = Recording {
+                best: Best::new(5, Some(7)),
+                offered: Vec::new(),
+                skips: false,
+            };
+            let mut scan = PrunedScan::new(scorer((0..5000).collect()), vec![Box::new(clause)]);
+            for range in [0..2000, 2000..5000] {
+                // (told again in every range)
+                places.skips = false;
+                scan.run(range, &mut places);
+            }
+            places
+        };
+        let falling: fn(DocId) -> Score = |doc| 1.0 / (doc + 1) as Score;
+        for slow in [false, true] {
+            // far below the bound: each may take a place until it is scored
+            let places = scan(falling, 10.0, slow);
+            assert!(!places.skips);
+            let kept = (0..5000).filter(|doc| doc % 7 != 0);
+            let kept: Vec<_> = kept.map(|doc| (doc, score(0.0, falling(doc)))).collect();
+            assert_eq!(places.offered, kept);
+            assert_eq!(places.best.places, kept[..5]);
+            // the first five take the places, and no other can
+            let places = scan(|_| 1.0, 1.0, slow);
+            assert!(places.skips);
+            assert_eq!(places.offered.len(), 5);
         }
     }
 
