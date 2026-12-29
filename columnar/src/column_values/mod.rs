@@ -173,6 +173,16 @@ pub trait ColumnValues<T: PartialOrd = u64>: Send + Sync + DowncastSync {
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = T> + 'a> {
         Box::new((0..self.num_vals()).map(|idx| self.get_val(idx)))
     }
+
+    /// Ranges of rows, ascending and disjoint, in which each value is known to be the one of the
+    /// row before plus one.
+    ///
+    /// A codec tells them from its metadata, without going over the values. A row outside them
+    /// may still follow the one before it: by default (and through a mapping of the values)
+    /// nothing is known.
+    fn consecutive_runs(&self) -> Vec<Range<RowId>> {
+        Vec::new()
+    }
 }
 downcast_rs::impl_downcast!(sync ColumnValues<T> where T: PartialOrd);
 
@@ -231,6 +241,10 @@ impl<T: Copy + PartialOrd + Debug + 'static> ColumnValues<T> for Arc<dyn ColumnV
     #[inline(always)]
     fn iter<'b>(&'b self) -> Box<dyn Iterator<Item = T> + 'b> {
         self.as_ref().iter()
+    }
+
+    fn consecutive_runs(&self) -> Vec<Range<RowId>> {
+        self.as_ref().consecutive_runs()
     }
 
     #[inline(always)]

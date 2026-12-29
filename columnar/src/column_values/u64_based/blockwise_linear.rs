@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::ops::Range;
 use std::sync::Arc;
 use std::{io, iter};
 
@@ -6,10 +7,10 @@ use common::{BinarySerializable, CountingWriter, DeserializeFrom, OwnedBytes};
 use fastdivide::DividerU64;
 use tantivy_bitpacker::{BitPacker, BitUnpacker, compute_num_bits};
 
-use crate::MonotonicallyMappableToU64;
 use crate::column_values::u64_based::line::Line;
 use crate::column_values::u64_based::{ColumnCodec, ColumnCodecEstimator, ColumnStats};
 use crate::column_values::{ColumnValues, VecColumn};
+use crate::{MonotonicallyMappableToU64, RowId};
 
 const BLOCK_SIZE: u32 = 512u32;
 
@@ -234,12 +235,42 @@ impl ColumnValues for BlockwiseLinearReader {
     fn num_vals(&self) -> u32 {
         self.stats.num_rows
     }
+
+    /// A block goes up by one per row when its line does (a slope of exactly one) and no row
+    /// departs from the line (no bits are stored). Only a block's two ends are evaluated, to join
+    /// it to the one before.
+    fn consecutive_runs(&self) -> Vec<Range<RowId>> {
+        let mut runs: Vec<Range<RowId>> = Vec::new();
+        if self.stats.gcd.get() != 1 {
+            return runs;
+        }
+        let mut start = 0;
+        for block in self.blocks.iter() {
+            let end = start + BLOCK_SIZE.min(self.stats.num_rows - start);
+            let on_line = block.bit_unpacker.bit_width() == 0 && block.line.slope == 1 << 32;
+            if on_line || end - start == 1 {
+                match runs.last_mut() {
+                    Some(run)
+                        if run.end == start
+                            && self.get_val(start - 1).checked_add(1)
+                                == Some(self.get_val(start)) =>
+                    {
+                        run.end = end
+                    }
+                    _ => runs.push(start..end),
+                }
+            }
+            start = end;
+        }
+        runs
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::column_values::u64_based::tests::create_and_validate;
+    use crate::column_values::{CodecType, serialize_and_load_u64_based_column_values};
 
     // A block boundary where a high run ends and a low run begins: y0 ≈ 2^32, y511 ≈ 0.
     // This large jump used to cause an overflow which made us render all value on 64b
@@ -280,6 +311,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(actual_compression_rate, 0.175);
+    }
+
+    fn runs_of(vals: &[u64]) -> Vec<Range<RowId>> {
+        let column =
+            serialize_and_load_u64_based_column_values::<u64>(&vals, &[CodecType::BlockwiseLinear]);
+        let runs = column.consecutive_runs();
+        for run in &runs {
+            for row in run.start + 1..run.end {
+                assert_eq!(
+                    column.get_val(row),
+                    column.get_val(row - 1) + 1,
+                    "row {row}"
+                );
+            }
+        }
+        assert!(runs.windows(2).all(|w| w[0].end <= w[1].start));
+        runs
+    }
+
+    #[test]
+    fn test_consecutive_runs() {
+        for len in [2u32, 3, 511, 512, 513, 1024, 1025, 5000] {
+            let vals: Vec<u64> = (0..u64::from(len)).map(|i| 7_000_000 + i).collect();
+            assert_eq!(runs_of(&vals), vec![0..len], "{len} values");
+        }
+        // a gap between two blocks
+        let vals: Vec<u64> = (0..2048)
+            .map(|i| if i < 1024 { i } else { i + 1 })
+            .collect();
+        assert_eq!(runs_of(&vals), vec![0..1024, 1024..2048]);
+        // a repeated value whose block still rises by its length: 599, 600, 600, 602
+        let vals: Vec<u64> = (0..2048).map(|i| if i == 601 { 600 } else { i }).collect();
+        assert_eq!(runs_of(&vals), vec![0..512, 1024..2048]);
+        // every second number, and one number only
+        assert!(runs_of(&(0..2048).map(|i| i * 2).collect::<Vec<_>>()).is_empty());
+        assert!(runs_of(&[5; 2048]).is_empty());
+    }
+
+    #[test]
+    fn test_consecutive_runs_hold_for_random_steps() {
+        for _ in 0..200 {
+            let mut value = 0;
+            let vals: Vec<u64> = (0..3000)
+                .map(|_| {
+                    value += match rand::random::<u16>() % 1000 {
+                        0 => 0,
+                        1 => 2,
+                        _ => 1,
+                    };
+                    value
+                })
+                .collect();
+            runs_of(&vals);
+        }
     }
 
     #[test]
