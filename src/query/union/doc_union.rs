@@ -3,12 +3,14 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use common::TinySet;
+
 use super::term_lists::DecodedDocs;
 use super::term_lists::{
     gallop, summed_docs, BlockBuffers, BlockPlace, LongList, PositionReader, ShortTerms,
 };
 use super::TermLists;
-use crate::docset::{DocSet, TERMINATED};
+use crate::docset::{DocSet, BLOCK_NUM_TINYBITSETS, BLOCK_WINDOW, TERMINATED};
 use crate::index::SegmentReader;
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::postings::Postings;
@@ -312,6 +314,35 @@ impl DocSet for DocUnion {
         self.move_to(next)
     }
 
+    /// Copies the words of the window it reads anyway.
+    fn fill_bitset_block(
+        &mut self,
+        min_doc: DocId,
+        mask: &mut [TinySet; BLOCK_NUM_TINYBITSETS],
+    ) -> DocId {
+        let horizon = min_doc + BLOCK_WINDOW;
+        let mut doc = self.seek(min_doc);
+        if min_doc % BLOCK_WINDOW != 0 || self.window < BLOCK_WINDOW {
+            while doc < horizon.min(TERMINATED) {
+                let at = doc - min_doc;
+                mask[(at / 64) as usize].insert_mut(at % 64);
+                doc = self.advance();
+            }
+            return doc;
+        }
+        if doc >= horizon {
+            return doc;
+        }
+        if !self.loaded {
+            self.load();
+        }
+        let from = ((min_doc - self.start) / 64) as usize;
+        for (mask, word) in mask.iter_mut().zip(&self.words[from..]) {
+            *mask = mask.union(TinySet::deserialize(word.to_le_bytes()));
+        }
+        self.seek(horizon)
+    }
+
     fn doc(&self) -> DocId {
         self.doc
     }
@@ -539,9 +570,11 @@ mod tests {
     use rand::{Rng, SeedableRng};
 
     use super::{gallop, window_of, DocUnion, TermLists, MAX_WINDOW, MIN_WINDOW};
+    use common::TinySet;
+
     use crate::collector::Count;
     use crate::directory::failing_directory::FailingDirectory;
-    use crate::docset::{DocSet, TERMINATED};
+    use crate::docset::{DocSet, BLOCK_NUM_TINYBITSETS, BLOCK_WINDOW, TERMINATED};
     use crate::index::InvertedIndexReader;
     use crate::postings::{Postings, TermInfo};
     use crate::query::union::{PositionsOf, SimpleUnion};
@@ -1022,6 +1055,25 @@ mod tests {
                 assert_eq!(union.doc(), want[0]);
                 assert_eq!(rest(&mut union), want[1..]);
                 assert!(union.buffers.decoded <= blocks);
+                // as bits: every block, some of them, and blocks that start between two words
+                for (first, step) in [(0, BLOCK_WINDOW), (0, 3 * BLOCK_WINDOW), (77, BLOCK_WINDOW)]
+                {
+                    let mut union = DocUnion::with_window(lists.clone(), window);
+                    for start in (first..max_doc).step_by(step as usize) {
+                        let mut mask = [TinySet::empty(); BLOCK_NUM_TINYBITSETS];
+                        let next = union.fill_bitset_block(start, &mut mask);
+                        let end = start + BLOCK_WINDOW;
+                        let bits = mask.iter().zip(0..).flat_map(|(docs, word)| {
+                            docs.into_iter().map(move |bit| start + word * 64 + bit)
+                        });
+                        let in_block = |doc: &DocId| (start..end).contains(doc);
+                        let wanted: Vec<DocId> = want.iter().copied().filter(in_block).collect();
+                        assert_eq!(bits.collect::<Vec<_>>(), wanted, "{start}, {window}");
+                        let after = want.iter().copied().find(|&doc| doc >= end);
+                        assert_eq!(next, after.unwrap_or(TERMINATED));
+                        assert_eq!(union.doc(), next);
+                    }
+                }
                 for target in [
                     0,
                     5,

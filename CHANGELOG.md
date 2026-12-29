@@ -2,6 +2,7 @@ Unreleased
 ================================
 
 ## Features/Improvements
+- `DocUnion` fills a `DocSet::fill_bitset_block` from the words of the window it reads, instead of doc by doc; `TinySet`, `BLOCK_WINDOW` and `BLOCK_NUM_TINYBITSETS` are exported for callers of that method.
 - An I/O error on an indexing worker thread keeps its kind: a segment file that fails to write is `TantivyError::IoError` (the store, fast field and field norm writers made it `InternalError`), and `add_document`, `run` and `wait_merging_threads` return the worker's own error instead of `ErrorInThread` ("an index writer was killed"). An `AutomatonWeight` capped across segments returns the kind of a read that failed in its walk (it was `Other`).
 - `SpanQuery` and `RegexPhraseQuery` read every matched term's bytes when a scorer opens and only decode them later, so a read that fails is the scorer's error instead of a panic while it runs.
 - A query with excluded clauses (`Exclude`) tells the cost of the docs it reads (`DocSet::cost`), not its estimated number of hits.
